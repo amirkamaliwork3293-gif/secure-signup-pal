@@ -29,6 +29,10 @@ export function clientIp(): string {
     if (!h) return "unknown";
     const cf = h.get("cf-connecting-ip");
     if (cf?.trim()) return cf.trim();
+    // ابرآروان (CDN ایرانی جلوی سایت) IP واقعی کاربر را در ar-real-ip می‌فرستد؛ بدون این،
+    // همهٔ کاربران ایرانی با IP چند سرور ابرآروان دیده می‌شوند و زود به سقف محدودیت می‌خورند.
+    const arvan = h.get("ar-real-ip")?.trim();
+    if (arvan && /^[0-9a-f.:]{3,45}$/i.test(arvan)) return arvan;
     const xff = h.get("x-forwarded-for");
     if (xff) {
       const first = xff.split(",")[0]!.trim();

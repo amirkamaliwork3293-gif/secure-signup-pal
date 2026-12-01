@@ -72,6 +72,7 @@ function VoiceProductsPageInner() {
     setEngine(rec.engine);
     if (rec.engine === "none") setManualMode(true);
     return () => {
+      recognizerRef.current = null;
       void rec.cancel();
     };
   }, []);
@@ -150,6 +151,7 @@ function VoiceProductsPageInner() {
             unitNames: unitDefs.map((u) => u.name),
           },
         });
+        if (!recognizerRef.current) return;
         if (llm.available && llm.items.length > 0) {
           const localItems: ParsedProductItem[] = llm.items.map((it) => ({
             rawClause: it.name,
@@ -185,6 +187,7 @@ function VoiceProductsPageInner() {
     setResults(previous => [...resolved, ...previous]);
   };
 
+  const commands = useRef(Promise.resolve());
   const startListening = async () => {
     const rec = recognizerRef.current;
     if (!rec) return;
@@ -195,8 +198,11 @@ function VoiceProductsPageInner() {
     await rec.start({
       onPartial: (t) => setTranscript(t),
       onResult: (t) => {
-        setListening(false);
-        void processTranscript(t);
+        commands.current = commands.current.then(() => {
+          if (recognizerRef.current === rec) return processTranscript(t);
+        }).catch(() => {
+          setError("پردازش دستور انجام نشد.");
+        });
       },
       onError: (msg) => {
         setListening(false);
@@ -262,7 +268,7 @@ function VoiceProductsPageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… پس از پایان صحبت، برای پردازش بزنید" : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… پس از هر دستور کمی مکث کنید. برای پایان بزنید." : "برای صحبت بزنید"}
           </div>
           <button
             type="button"

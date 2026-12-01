@@ -195,17 +195,27 @@ function createWebSpeechRecognizer(continuous: boolean): Recognizer {
         rec.continuous = continuous;
         rec.interimResults = true;
         rec.maxAlternatives = 1;
+        let delivered = 0;
         let finalText = "";
         rec.onresult = (e) => {
+          const fresh: string[] = [];
           finalText = "";
           let interim = "";
           for (let i = 0; i < e.results.length; i++) {
             const r = e.results[i];
             const txt = r[0]?.transcript ?? "";
-            if (r.isFinal) finalText = (finalText + " " + txt).trim();
-            else interim += txt;
+            if (r.isFinal) {
+              finalText = (finalText + " " + txt).trim();
+              if (continuous && i >= delivered) {
+                fresh.push(txt);
+                delivered = i + 1;
+              }
+            } else interim += " " + txt;
           }
-          h.onPartial?.((finalText + " " + interim).trim());
+          const preview = continuous ? interim.trim() : (finalText + " " + interim).trim();
+          if (preview) h.onPartial?.(preview);
+          const command = fresh.join(" ").trim();
+          if (command) h.onResult(command);
         };
         rec.onerror = (e) => {
           if (e.error === "not-allowed" || e.error === "service-not-allowed") notifyUnavailable(h, MIC_DENIED_MSG);
@@ -213,7 +223,7 @@ function createWebSpeechRecognizer(continuous: boolean): Recognizer {
           else h.onError("خطا در تشخیص گفتار. دوباره تلاش کنید.");
         };
         rec.onend = () => {
-          if (finalText.trim()) h.onResult(finalText.trim());
+          if (!continuous && finalText.trim()) h.onResult(finalText.trim());
           h.onEnd?.();
         };
         rec.start();
@@ -276,116 +286,143 @@ async function blobToBase64(blob: Blob): Promise<string> {
  * ندارد یا عملاً کار نمی‌کند. صدا با MediaRecorder ضبط و برای رونویسی به سرور
  * (Lovable AI) فرستاده می‌شود. این مسیر کاملاً مستقل از مسیر اندروید/نیتیو است.
  */
-function createRecordingRecognizer(): Recognizer {
-  let recorder: MediaRecorder | null = null;
-  let stream: MediaStream | null = null;
-  let chunks: Blob[] = [];
-  let handlers: StartHandlers | null = null;
-  let mime = "";
-  let requested = 0;
+function createRecordingRecognizer(continuous: boolean): Recognizer {
+  let generation = 0;
+  let recorder: MediaRecorder | undefined;
+  let stream: MediaStream | undefined;
+  let context: AudioContext | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let stopping = false;
+  let pending: StartHandlers | undefined;
+  let awaitingPermission = false;
 
-  const cleanup = () => {
-    try {
-      stream?.getTracks().forEach((t) => t.stop());
-    } catch {
-      /* ignore */
-    }
-    stream = null;
-    recorder = null;
-  };
-
-  const finish = async () => {
-    const h = handlers;
-    handlers = null;
-    if (!h) return;
-    const blob = new Blob(chunks, { type: mime || "audio/mp4" });
-    chunks = [];
-    cleanup();
-    if (blob.size < 1500) {
-      h.onError(NO_SPEECH_MSG);
-      h.onEnd?.();
-      return;
-    }
-    try {
-      const { transcribeAudio } = await import("./stt.functions");
-      const b64 = await blobToBase64(blob);
-      const res = await transcribeAudio({
-        data: { audioBase64: b64, format: extFromMime(mime), language: "fa" },
-      });
-      if (res.ok && res.text.trim()) h.onResult(res.text.trim());
-      else h.onError(res.ok ? NO_SPEECH_MSG : res.error);
-    } catch (e) {
-      h.onError("ارتباط با سرویس تشخیص گفتار برقرار نشد: " + String((e as Error)?.message ?? e));
-    }
-    h.onEnd?.();
+  const release = () => {
+    clearInterval(timer);
+    if (context) void context.close().catch(() => {});
+    context = undefined;
+    stream?.getTracks().forEach(track => track.stop());
+    stream = undefined;
+    recorder = undefined;
   };
 
   return {
     engine: "record",
     isSupported: true,
-    start: async (h) => {
-      const request = ++requested;
-      handlers = h;
-      chunks = [];
+    async start(h) {
+      const session = ++generation;
+      const active = () => session === generation;
+      stopping = false;
+      pending = h;
+      awaitingPermission = true;
+      let queue = Promise.resolve();
+      const fail = (message: string) => {
+        if (!active()) return;
+        ++generation;
+        pending = undefined;
+        release();
+        h.onError(message);
+        h.onEnd?.();
+      };
       try {
+        // Safari may only unlock Web Audio during the microphone button gesture.
+        const Context = globalThis.AudioContext ??
+          (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (continuous && Context) {
+          context = new Context();
+          void context.resume().catch(() => {});
+        }
         const acquired = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (request !== requested) {
+        if (!active()) {
           acquired.getTracks().forEach(track => track.stop());
           return;
         }
+        awaitingPermission = false;
         stream = acquired;
-      } catch (e) {
-        if (request !== requested) return;
-        handlers = null;
-        const name = (e as Error)?.name ?? "";
-        if (name === "NotAllowedError" || name === "SecurityError") notifyUnavailable(h, MIC_DENIED_MSG);
-        else notifyUnavailable(h, MIC_MISSING_MSG);
-        h.onEnd?.();
-        return;
-      }
-      try {
-        mime = pickMimeType();
-        recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-        if (!mime) mime = recorder.mimeType || "audio/mp4";
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-        };
-        recorder.onstop = () => {
-          void finish();
-        };
-        // بدون timeslice → یک فایل کامل و قابل‌پخش تولید می‌شود (لازمِ iOS)
-        recorder.start();
-      } catch (e) {
-        handlers = null;
-        cleanup();
-        notifyUnavailable(h, MIC_MISSING_MSG + " (" + String((e as Error)?.message ?? e) + ")");
-        h.onEnd?.();
-      }
-    },
-    cancel: async () => {
-      ++requested;
-      handlers = null;
-      chunks = [];
-      if (recorder) {
-        recorder.onstop = null;
-        recorder.ondataavailable = null;
-        if (recorder.state !== "inactive") recorder.stop();
-      }
-      cleanup();
-    },
-    stop: async () => {
-      try {
-        if (recorder && recorder.state !== "inactive") recorder.stop();
-        else {
-          ++requested;
-          const pending = handlers;
-          handlers = null;
-          cleanup();
-          pending?.onEnd?.();
+        const mime = pickMimeType();
+        const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        recorder = rec;
+        const format = extFromMime(rec.mimeType || mime);
+        let chunks: Blob[] = [];
+        let lastVoice = 0;
+        let segmentStart = Date.now();
+        let meter: AnalyserNode | undefined;
+        if (context) {
+          meter = context.createAnalyser();
+          context.createMediaStreamSource(stream).connect(meter);
         }
-      } catch {
-        cleanup();
+        rec.ondataavailable = ev => {
+          if (ev.data.size) chunks.push(ev.data);
+        };
+        rec.onerror = () => fail("ضبط صدا متوقف شد. میکروفون را دوباره روشن کنید.");
+        rec.onstop = () => {
+          if (!active()) return;
+          const blob = new Blob(chunks, { type: rec.mimeType || mime });
+          chunks = [];
+          const final = stopping || !continuous || !stream?.active;
+          const hasSpeech = lastVoice > 0 || !meter || context?.state !== "running";
+          lastVoice = 0;
+          segmentStart = Date.now();
+          if (final) release();
+          else {
+            // Each utterance is a complete audio file. Keep capturing while it uploads.
+            try { rec.start(); }
+            catch { fail(MIC_MISSING_MSG); return; }
+          }
+          queue = queue.then(async () => {
+            if (!active()) return;
+            if (hasSpeech && blob.size >= 1500) {
+              const { transcribeAudio } = await import("./stt.functions");
+              const audioBase64 = await blobToBase64(blob);
+              if (!active()) return;
+              const res = await transcribeAudio({ data: { audioBase64, format, language: "fa" } });
+              if (!active()) return;
+              if (!res.ok) { fail(res.error); return; }
+              if (res.text.trim()) h.onResult(res.text.trim());
+              else if (!continuous) h.onError(NO_SPEECH_MSG);
+            } else if (!continuous) h.onError(NO_SPEECH_MSG);
+            if (final) {
+              pending = undefined;
+              h.onEnd?.();
+            }
+          }).catch(() => fail("ارتباط با سرویس تشخیص گفتار برقرار نشد."));
+        };
+        rec.start();
+        if (meter) {
+          const analyser = meter;
+          const samples = new Float32Array(analyser.fftSize);
+          timer = setInterval(() => {
+            if (rec.state !== "recording" || context?.state !== "running") return;
+            analyser.getFloatTimeDomainData(samples);
+            const level = Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length);
+            const now = Date.now();
+            if (level > 0.012) lastVoice = now;
+            if (lastVoice ? now - lastVoice >= 1000 : now - segmentStart >= 15000) rec.stop();
+          }, 100);
+        }
+      } catch (e) {
+        if (!active()) return;
+        release();
+        pending = undefined;
+        notifyUnavailable(h, (e as Error).name === "NotAllowedError" ? MIC_DENIED_MSG : MIC_MISSING_MSG);
+        h.onEnd?.();
       }
+    },
+    async stop() {
+      stopping = true;
+      if (recorder?.state === "recording") recorder.stop();
+      else if (awaitingPermission && pending) {
+        ++generation;
+        const h = pending;
+        pending = undefined;
+        release();
+        h.onEnd?.();
+      }
+    },
+    async cancel() {
+      ++generation;
+      pending = undefined;
+      if (recorder?.state === "recording") recorder.stop();
+      release();
     },
   };
 }
@@ -416,7 +453,7 @@ export function detectEngine(): SpeechEngine {
 export function createRecognizer(continuous = false): Recognizer {
   const engine = detectEngine();
   if (engine === "native") return createNativeRecognizer();
-  if (engine === "record") return createRecordingRecognizer();
+  if (engine === "record") return createRecordingRecognizer(continuous);
   if (engine === "web") return createWebSpeechRecognizer(continuous);
   return {
     engine: "none",
@@ -440,35 +477,29 @@ export function createDictationRecognizer(): Recognizer & { cancel: () => Promis
       const current = ++generation;
       clearTimeout(restart);
       finishing = false;
-      let text = "";
-      let partial = "";
+      let heard = false;
       let failed = false;
       const active = () => current === generation;
-      const join = (segment: string) => [text, segment.trim()].filter(Boolean).join(" ");
       complete = () => {
         if (!active()) return;
         ++generation;
         complete = undefined;
-        const result = join(partial);
-        if (!failed && result) h.onResult(result);
-        else if (!failed) h.onError(NO_SPEECH_MSG);
+        if (!failed && !heard) h.onError(NO_SPEECH_MSG);
         h.onEnd?.();
       };
       const segment = async () => {
         if (!active()) return;
         restart = undefined;
-        partial = "";
         await engine.start({
           onPartial(value) {
             if (!active()) return;
-            partial = value;
-            h.onPartial?.(join(value));
+            h.onPartial?.(value);
           },
           onResult(value) {
             if (!active()) return;
-            text = join(value);
-            partial = "";
-            h.onPartial?.(text);
+            if (failed || !value.trim()) return;
+            heard = true;
+            h.onResult(value.trim());
           },
           onError(message) {
             if (!active() || (message === NO_SPEECH_MSG && engine.engine !== "record")) return;
@@ -484,8 +515,6 @@ export function createDictationRecognizer(): Recognizer & { cancel: () => Promis
             if (!active()) return;
             if (finishing || failed || engine.engine === "record") complete?.();
             else {
-              text = join(partial);
-              partial = "";
               restart = setTimeout(() => void segment(), 250);
             }
           },

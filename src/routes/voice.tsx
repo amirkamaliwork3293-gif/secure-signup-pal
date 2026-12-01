@@ -79,7 +79,6 @@ function vibrate(ms: number) {
 }
 
 function VoicePageInner() {
-  const [allProducts] = products.useAll();
   const [allCustomers] = customers.useAll();
   const [inv, setInv] = invoice.useCurrent();
   const recognizerRef = useRef<ReturnType<typeof createDictationRecognizer> | null>(null);
@@ -130,6 +129,7 @@ function VoicePageInner() {
     }
 
     return () => {
+      recognizerRef.current = null;
       void rec.cancel();
     };
   }, []);
@@ -285,6 +285,8 @@ function VoicePageInner() {
     setTranscript(trimmed);
 
     try {
+      const currentInvoiceId = invoice.getCurrent().id;
+      const allProducts = products.getAll();
       const parsed = parseVoiceText(trimmed, allProducts);
       applyMeta(parsed.customerName, parsed.customerPhone, parsed.paymentMethod);
 
@@ -300,6 +302,7 @@ function VoicePageInner() {
           const llm = await parseVoiceInvoiceLLM({
             data: { transcript: trimmed, productNames: allProducts.map((p) => p.name) },
           });
+          if (!recognizerRef.current || invoice.getCurrent().id !== currentInvoiceId) return;
           if (llm.available && llm.items.length > 0) {
             applyMeta(llm.customerName, parsed.customerPhone, llm.paymentMethod);
             // هر آیتم LLM را با همان منطق محلی روی محصول پیشنهادی تطبیق و افزوده می‌کنیم
@@ -349,6 +352,7 @@ function VoicePageInner() {
     }
   };
 
+  const commands = useRef(Promise.resolve());
   const startListening = async () => {
     const rec = recognizerRef.current;
     if (!rec) return;
@@ -360,8 +364,11 @@ function VoicePageInner() {
     await rec.start({
       onPartial: (t) => setTranscript(t),
       onResult: (t) => {
-        setListening(false);
-        void processTranscript(t);
+        commands.current = commands.current.then(() => {
+          if (recognizerRef.current === rec) return processTranscript(t);
+        }).catch(() => {
+          setError("پردازش دستور انجام نشد.");
+        });
       },
       onError: (msg) => {
         setListening(false);
@@ -440,7 +447,7 @@ function VoicePageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… پس از پایان صحبت، برای پردازش بزنید" : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… پس از هر دستور کمی مکث کنید. برای پایان بزنید." : "برای صحبت بزنید"}
           </div>
           <button
             type="button"

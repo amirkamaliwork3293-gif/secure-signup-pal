@@ -387,7 +387,10 @@ jobs:
                       speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
                   }
                   speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                      @Override public void onReadyForSpeech(Bundle params) {}
+                      @Override public void onReadyForSpeech(Bundle params) {
+                          WebView view = MainActivity.this.bridge.getWebView();
+                          view.post(() -> view.evaluateJavascript("window.dispatchEvent(new Event('kamali-native-speech-ready'))", null));
+                      }
                       @Override public void onBeginningOfSpeech() {}
                       @Override public void onRmsChanged(float rmsdB) {}
                       @Override public void onBufferReceived(byte[] buffer) {}
@@ -442,6 +445,7 @@ jobs:
                   @JavascriptInterface
                   public void stop() {
                       runOnUiThread(() -> {
+                          pendingVoiceStart = false;
                           if (speechRecognizer != null) {
                               try { speechRecognizer.stopListening(); } catch (Exception ignored) {}
                           }

@@ -18,7 +18,7 @@ import {
   parseProductVoiceText,
   type ParsedProductItem,
 } from "@/lib/voice/product-nlu";
-import { createRecognizer, type Recognizer, type SpeechEngine } from "@/lib/voice/speech";
+import { createDictationRecognizer, type SpeechEngine } from "@/lib/voice/speech";
 import { parseVoiceProductLLM } from "@/lib/api/voice.functions";
 import {
   Mic,
@@ -54,8 +54,7 @@ function vibrate(ms: number) {
 }
 
 function VoiceProductsPageInner() {
-  const [list, setList] = products.useAll();
-  const recognizerRef = useRef<Recognizer | null>(null);
+  const recognizerRef = useRef<ReturnType<typeof createDictationRecognizer> | null>(null);
   const [engine, setEngine] = useState<SpeechEngine>("none");
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
@@ -68,12 +67,12 @@ function VoiceProductsPageInner() {
   const [addedCount, setAddedCount] = useState(0);
 
   useEffect(() => {
-    const rec = createRecognizer();
+    const rec = createDictationRecognizer();
     recognizerRef.current = rec;
     setEngine(rec.engine);
     if (rec.engine === "none") setManualMode(true);
     return () => {
-      void rec.stop();
+      void rec.cancel();
     };
   }, []);
 
@@ -81,6 +80,7 @@ function VoiceProductsPageInner() {
     const valid = items.filter((i) => i.name.trim() && i.price && i.price > 0);
     if (valid.length === 0) return [];
 
+    const list = products.getAll();
     const taken = new Set(list.map((p) => p.code).filter(Boolean));
     const created: Product[] = valid.map((item) => {
       const product: Product = {
@@ -95,7 +95,10 @@ function VoiceProductsPageInner() {
       return product;
     });
 
-    setList([...created, ...list]);
+    if (!products.save([...created, ...list])) {
+      setError("کالا ذخیره نشد. وضعیت اتصال و دسترسی را بررسی کنید.");
+      return [];
+    }
     vibrate(40);
     setAddedCount((c) => c + created.length);
     return created;
@@ -103,7 +106,6 @@ function VoiceProductsPageInner() {
 
   const resolveItems = (parsedItems: ParsedProductItem[]): ResolvedProduct[] => {
     const highConf = parsedItems.filter((i) => i.confidence === "high");
-    const partial = parsedItems.filter((i) => i.confidence !== "high");
     const created = addProductsBatch(highConf);
 
     const resolved: ResolvedProduct[] = [];
@@ -155,7 +157,7 @@ function VoiceProductsPageInner() {
             stock: it.stock,
             unit: it.unit,
             price: it.price,
-            confidence: it.name && it.price > 0 ? "high" : "partial",
+            confidence: "partial",
           }));
           resolved = resolveItems(localItems);
         }
@@ -180,7 +182,7 @@ function VoiceProductsPageInner() {
       ];
     }
 
-    setResults(resolved);
+    setResults(previous => [...resolved, ...previous]);
   };
 
   const startListening = async () => {
@@ -188,7 +190,6 @@ function VoiceProductsPageInner() {
     if (!rec) return;
     setError(null);
     setNotice(null);
-    setResults([]);
     setTranscript("");
     setListening(true);
     await rec.start({
@@ -212,7 +213,6 @@ function VoiceProductsPageInner() {
   };
 
   const stopListening = async () => {
-    setListening(false);
     await recognizerRef.current?.stop();
   };
 
@@ -262,11 +262,15 @@ function VoiceProductsPageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… دوباره بزنید تا متوقف شود" : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… پس از پایان صحبت، برای پردازش بزنید" : "برای صحبت بزنید"}
           </div>
           <button
             type="button"
-            onClick={() => setManualMode(true)}
+            onClick={() => {
+              void recognizerRef.current?.cancel();
+              setListening(false);
+              setManualMode(true);
+            }}
             className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             <Keyboard className="h-3.5 w-3.5" />

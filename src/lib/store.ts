@@ -2997,12 +2997,12 @@ function reconcileStockForInvoiceEdit(oldItems: InvoiceItem[], newItems: Invoice
  * ویرایش فاکتور خرید: موجودی انبار باید با اختلاف تعداد (جدید − قدیم) زیاد/کم شود
  * چون هنگام ثبت اولیه، موجودی اضافه شده بود.
  */
-function reconcileStockForPurchaseEdit(oldItems: PurchaseItem[], newItems: PurchaseItem[]) {
-  const list = read<Product[]>(PRODUCTS_KEY, []);
+function reconcileStockForPurchaseEdit(oldItems: PurchaseItem[], newItems: PurchaseItem[], added: Product[] = []) {
+  const list = [...read<Product[]>(PRODUCTS_KEY, []), ...added];
   // اختلاف به واحد خود کالا (خرید گرمی برای کالای کیلوگرمی درست تبدیل می‌شود)
   const deltaByProduct = purchaseEditStockDeltas(oldItems, newItems, list);
-  if (deltaByProduct.size === 0) return;
-  let changed = false;
+  if (deltaByProduct.size === 0 && !added.length) return true;
+  let changed = added.length > 0;
   const next = list.map((p) => {
     if (!productTracksStock(p)) return p;
     const delta = deltaByProduct.get(p.id);
@@ -3010,7 +3010,7 @@ function reconcileStockForPurchaseEdit(oldItems: PurchaseItem[], newItems: Purch
     changed = true;
     return { ...p, stock: applyStockDelta(p.stock, delta) };
   });
-  if (changed) products.save(next);
+  return !changed || products.save(next);
 }
 
 export const invoice = {
@@ -3191,6 +3191,19 @@ export const invoice = {
 
 // ─── Purchase invoices ───────────────────────────────────────────────────────
 
+function productFromPurchase(item: PurchaseItem, cats: Category[], stock: number): Product {
+  return {
+    id: cryptoId(),
+    name: item.name.trim() || "کالای بدون نام",
+    price: item.sellPrice && item.sellPrice > 0 ? item.sellPrice : Math.round(item.buyPrice * 1.3),
+    category: item.category || cats[0]?.name || "",
+    code: "",
+    stock,
+    buyPrice: item.buyPrice,
+    unit: item.unit || COUNT_UNIT,
+  };
+}
+
 export const purchases = {
   useAll: () => useStore<Purchase[]>(PURCHASES_KEY, []),
   getAll: () => read<Purchase[]>(PURCHASES_KEY, []),
@@ -3204,7 +3217,9 @@ export const purchases = {
    * در غیر این صورت (پیش‌فرض قبلی) تاریخ لحظه‌ی ثبت است.
    */
   archive: (p: Purchase, opts?: { keepCreatedAt?: boolean }) => {
-    if (!assertBusinessWriteAllowed()) return p;
+    if (!assertBusinessWriteAllowed()) return null;
+    const existing = read<Purchase[]>(PURCHASES_KEY, []).find(row => row.id === p.id);
+    if (existing) return existing;
     const stamped: Purchase = { ...p, createdAt: opts?.keepCreatedAt ? p.createdAt : Date.now() };
 
     const list = read<Product[]>(PRODUCTS_KEY, []);
@@ -3227,24 +3242,13 @@ export const purchases = {
         resolvedItems.push({ ...item, productId: prev.id, name: prev.name });
       } else {
         // کالای جدید — در انبار ساخته می‌شود تا از این پس در فروش هم قابل انتخاب باشد
-        const category = item.category || cats[0]?.name || "";
-        const newProduct: Product = {
-          id: cryptoId(),
-          name: item.name.trim() || "کالای بدون نام",
-          price:
-            item.sellPrice && item.sellPrice > 0 ? item.sellPrice : Math.round(item.buyPrice * 1.3),
-          category,
-          code: "",
-          stock: roundQty(Math.max(0, item.quantity)),
-          buyPrice: item.buyPrice,
-          unit: item.unit || COUNT_UNIT,
-        };
+        const newProduct = productFromPurchase(item, cats, roundQty(Math.max(0, item.quantity)));
         nextProducts.push(newProduct);
         resolvedItems.push({ ...item, productId: newProduct.id, name: newProduct.name });
       }
     }
 
-    products.save(nextProducts);
+    if (!products.save(nextProducts)) return null;
     let saved: Purchase = { ...stamped, items: resolvedItems };
     if (!saved.supplierCustomerId && (saved.supplierName?.trim() || saved.supplierPhone?.trim())) {
       // فقط تطبیق یکتا (شناسه/تلفن/نام کامل)؛ هم‌نامِ چندگانه وصل نمی‌شود
@@ -3270,10 +3274,21 @@ export const purchases = {
    * ویرایش فاکتور خرید از تاریخچه. اختلاف تعداد اقلام روی موجودی انبار اعمال
    * می‌شود تا «محصولات» و «انبار» با فاکتور ویرایش‌شده هم‌خوان بمانند.
    */
-  updateHistory: (updated: Purchase) => {
+  updateHistory: (updated: Purchase, original?: Purchase) => {
     const hist = read<Purchase[]>(PURCHASES_KEY, []);
     const prev = hist.find((p) => p.id === updated.id);
-    if (prev) reconcileStockForPurchaseEdit(prev.items, updated.items);
+    if (!prev || !assertBusinessWriteAllowed()) return null;
+    if (original && JSON.stringify(original.items) !== JSON.stringify(prev.items)) return null;
+    const cats = read<Category[]>(CATEGORIES_KEY, DEFAULT_CATEGORIES);
+    const added: Product[] = [];
+    const items = updated.items.map(item => {
+      if (item.productId || !item.name.trim()) return item;
+      const product = productFromPurchase(item, cats, 0);
+      added.push(product);
+      return { ...item, productId: product.id };
+    });
+    updated = { ...updated, items };
+    if (!reconcileStockForPurchaseEdit(prev.items, items, added)) return null;
     const supplierId = customers.syncPurchaseCredit(updated);
     const saved =
       supplierId && updated.supplierCustomerId !== supplierId
@@ -3283,6 +3298,7 @@ export const purchases = {
       PURCHASES_KEY,
       hist.map((p) => (p.id === updated.id ? saved : p)),
     );
+    return saved;
   },
   /**
    * حذف فاکتور خرید. پیش‌فرض (مثل قبل) موجودی انبار دست نمی‌خورد؛ با

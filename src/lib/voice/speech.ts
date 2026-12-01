@@ -30,6 +30,7 @@ export type Recognizer = {
   isSupported: boolean;
   start: (handlers: StartHandlers) => Promise<void>;
   stop: () => Promise<void>;
+  cancel?: () => Promise<void>;
 };
 
 const MIC_DENIED_MSG = "اجازه میکروفون داده نشد. یک‌بار دیگر دکمه میکروفون را بزنید و اجازه را تأیید کنید.";
@@ -61,8 +62,13 @@ function createNativeRecognizer(): Recognizer {
   let errorListener: ((ev: Event) => void) | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const ready = () => {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  };
+
   const removeListeners = () => {
     if (typeof window === "undefined") return;
+    window.removeEventListener("kamali-native-speech-ready", ready);
     if (resultListener) window.removeEventListener("kamali-native-speech-result", resultListener);
     if (partialListener) window.removeEventListener("kamali-native-speech-partial", partialListener);
     if (errorListener) window.removeEventListener("kamali-native-speech-error", errorListener);
@@ -89,7 +95,10 @@ function createNativeRecognizer(): Recognizer {
 
       partialListener = (ev: Event) => {
         const text = (ev as NativeSpeechEvent).detail?.text ?? "";
-        if (text) h.onPartial?.(text);
+        if (text) {
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+          h.onPartial?.(text);
+        }
       };
       resultListener = (ev: Event) => {
         removeListeners();
@@ -107,6 +116,7 @@ function createNativeRecognizer(): Recognizer {
         h.onEnd?.();
       };
 
+      window.addEventListener("kamali-native-speech-ready", ready);
       window.addEventListener("kamali-native-speech-result", resultListener);
       window.addEventListener("kamali-native-speech-partial", partialListener);
       window.addEventListener("kamali-native-speech-error", errorListener);
@@ -126,6 +136,10 @@ function createNativeRecognizer(): Recognizer {
         h.onError("میکروفون شروع نشد: " + String((e as Error)?.message ?? e));
         h.onEnd?.();
       }
+    },
+    cancel: async () => {
+      removeListeners();
+      nativeBridge()?.stop?.();
     },
     stop: async () => {
       const b = nativeBridge();
@@ -167,7 +181,7 @@ function webSpeechCtor(): (new () => WebSpeechRecognition) | null {
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
-function createWebSpeechRecognizer(): Recognizer {
+function createWebSpeechRecognizer(continuous: boolean): Recognizer {
   const Ctor = webSpeechCtor();
   let rec: WebSpeechRecognition | null = null;
   return {
@@ -178,16 +192,17 @@ function createWebSpeechRecognizer(): Recognizer {
       try {
         rec = new Ctor();
         rec.lang = "fa-IR";
-        rec.continuous = false;
+        rec.continuous = continuous;
         rec.interimResults = true;
         rec.maxAlternatives = 1;
         let finalText = "";
         rec.onresult = (e) => {
+          finalText = "";
           let interim = "";
-          for (let i = e.resultIndex; i < e.results.length; i++) {
+          for (let i = 0; i < e.results.length; i++) {
             const r = e.results[i];
             const txt = r[0]?.transcript ?? "";
-            if (r.isFinal) finalText += txt;
+            if (r.isFinal) finalText = (finalText + " " + txt).trim();
             else interim += txt;
           }
           h.onPartial?.((finalText + " " + interim).trim());
@@ -204,6 +219,7 @@ function createWebSpeechRecognizer(): Recognizer {
         rec.start();
       } catch {
         notifyUnavailable(h, MIC_MISSING_MSG);
+        h.onEnd?.();
       }
     },
     stop: async () => {
@@ -266,6 +282,7 @@ function createRecordingRecognizer(): Recognizer {
   let chunks: Blob[] = [];
   let handlers: StartHandlers | null = null;
   let mime = "";
+  let requested = 0;
 
   const cleanup = () => {
     try {
@@ -307,11 +324,18 @@ function createRecordingRecognizer(): Recognizer {
     engine: "record",
     isSupported: true,
     start: async (h) => {
+      const request = ++requested;
       handlers = h;
       chunks = [];
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const acquired = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (request !== requested) {
+          acquired.getTracks().forEach(track => track.stop());
+          return;
+        }
+        stream = acquired;
       } catch (e) {
+        if (request !== requested) return;
         handlers = null;
         const name = (e as Error)?.name ?? "";
         if (name === "NotAllowedError" || name === "SecurityError") notifyUnavailable(h, MIC_DENIED_MSG);
@@ -338,10 +362,27 @@ function createRecordingRecognizer(): Recognizer {
         h.onEnd?.();
       }
     },
+    cancel: async () => {
+      ++requested;
+      handlers = null;
+      chunks = [];
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        if (recorder.state !== "inactive") recorder.stop();
+      }
+      cleanup();
+    },
     stop: async () => {
       try {
         if (recorder && recorder.state !== "inactive") recorder.stop();
-        else cleanup();
+        else {
+          ++requested;
+          const pending = handlers;
+          handlers = null;
+          cleanup();
+          pending?.onEnd?.();
+        }
       } catch {
         cleanup();
       }
@@ -372,15 +413,101 @@ export function detectEngine(): SpeechEngine {
   return "none";
 }
 
-export function createRecognizer(): Recognizer {
+export function createRecognizer(continuous = false): Recognizer {
   const engine = detectEngine();
   if (engine === "native") return createNativeRecognizer();
   if (engine === "record") return createRecordingRecognizer();
-  if (engine === "web") return createWebSpeechRecognizer();
+  if (engine === "web") return createWebSpeechRecognizer(continuous);
   return {
     engine: "none",
     isSupported: false,
     start: async (h) => notifyUnavailable(h, MIC_MISSING_MSG),
     stop: async () => {},
+  };
+}
+
+// Android and some browsers end recognition at a pause. Keep one logical
+// dictation session across those segments until the user finishes or cancels.
+export function createDictationRecognizer(): Recognizer & { cancel: () => Promise<void> } {
+  const engine = createRecognizer(true);
+  let generation = 0;
+  let finishing = false;
+  let restart: ReturnType<typeof setTimeout> | undefined;
+  let complete: (() => void) | undefined;
+  return {
+    ...engine,
+    async start(h) {
+      const current = ++generation;
+      clearTimeout(restart);
+      finishing = false;
+      let text = "";
+      let partial = "";
+      let failed = false;
+      const active = () => current === generation;
+      const join = (segment: string) => [text, segment.trim()].filter(Boolean).join(" ");
+      complete = () => {
+        if (!active()) return;
+        ++generation;
+        complete = undefined;
+        const result = join(partial);
+        if (!failed && result) h.onResult(result);
+        else if (!failed) h.onError(NO_SPEECH_MSG);
+        h.onEnd?.();
+      };
+      const segment = async () => {
+        if (!active()) return;
+        restart = undefined;
+        partial = "";
+        await engine.start({
+          onPartial(value) {
+            if (!active()) return;
+            partial = value;
+            h.onPartial?.(join(value));
+          },
+          onResult(value) {
+            if (!active()) return;
+            text = join(value);
+            partial = "";
+            h.onPartial?.(text);
+          },
+          onError(message) {
+            if (!active() || (message === NO_SPEECH_MSG && engine.engine !== "record")) return;
+            failed = true;
+            h.onError(message);
+          },
+          onUnavailable(message) {
+            if (!active()) return;
+            failed = true;
+            notifyUnavailable(h, message);
+          },
+          onEnd() {
+            if (!active()) return;
+            if (finishing || failed || engine.engine === "record") complete?.();
+            else {
+              text = join(partial);
+              partial = "";
+              restart = setTimeout(() => void segment(), 250);
+            }
+          },
+        });
+      };
+      await segment();
+    },
+    async stop() {
+      if (finishing) return;
+      finishing = true;
+      if (restart !== undefined) {
+        clearTimeout(restart);
+        restart = undefined;
+        complete?.();
+      } else await engine.stop();
+    },
+    async cancel() {
+      ++generation;
+      clearTimeout(restart);
+      complete = undefined;
+      if (engine.cancel) await engine.cancel();
+      else await engine.stop();
+    },
   };
 }

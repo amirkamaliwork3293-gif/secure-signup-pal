@@ -1375,11 +1375,19 @@ function parseOpenInvoice(raw: string, norm: string, ctx: AssistantContext): Ass
  *   ۱۰) فاکتور فقط اگر کالا تطبیق شد یا جمله واقعاً دستور ثبت کالا باشد
  *   ۱۱) وگرنه unknown با راهنما — نه «کالایی پیدا نشد»
  */
+export function splitAssistantCommands(text: string): string[] {
+  return text.split(/(?:[؛;\n]+|(?:^|\s)(?:دستور بعدی|و بعدش|و سپس)(?:[،,:]|\s)+)/u)
+    .map(command => command.trim()).filter(Boolean);
+}
+
 export function parseAssistantCommand(text: string, context: AssistantContext): AssistantIntent {
-  const raw = (text ?? "").trim();
+  const raw = (text ?? "").trim().replace(/^(?:(?:سلام|کامیکس|لطفاً|لطفا|میشه|می‌شه)[،,؟\s]+)+/u, "").trim();
   const norm = normalizeFa(raw);
   if (!norm) return { kind: "unknown", raw, reason: "چیزی شنیده نشد." };
 
+  if (/(?:^|\s)(?:ثبت نکن|اضافه نکن|لغو کن|بی خیال|بیخیال)(?:$|[\s،.!؟])/.test(norm)) {
+    return { kind: "unknown", raw, reason: "این دستور اجرا نشد." };
+  }
   const now = context.now ?? Date.now();
   if (looksLikeOpenReminders(raw, norm, now)) return parseOpenReminders(raw, context);
   if (RE_REMINDER.test(norm)) return parseReminder(raw, norm, context);
@@ -1403,8 +1411,8 @@ export function parseAssistantCommand(text: string, context: AssistantContext): 
     };
   }
 
-  if (RE_PRICE_EDIT.test(norm)) return parseProductPriceEdit(raw, norm, context);
   if (looksLikeProductAdd(norm)) return parseProductAdd(raw, norm);
+  if (RE_PRICE_EDIT.test(norm)) return parseProductPriceEdit(raw, norm, context);
   if (
     RE_LEDGER.test(norm) ||
     RE_CREDITOR.test(norm) ||

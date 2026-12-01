@@ -160,6 +160,17 @@ assert.equal(stockOf("rice"), 5.7, "plain delete keeps stock (previous behaviour
 purchases.deleteFromHistory(gramBuy.id, { unstock: true });
 assert.equal(stockOf("rice"), 5, "delete + unstock removes the 700 g");
 
+const editedBuy = purchases.archive({ ...legacyBuy!, id: "edited-manual", items: [] });
+assert.ok(editedBuy);
+const manual = { name: "زعفران", productId: "", quantity: 3, unit: "گرم", buyPrice: 75 };
+const linked = purchases.updateHistory({ ...editedBuy, items: [manual] });
+assert.ok(linked?.items[0].productId);
+const linkedId = linked.items[0].productId;
+assert.equal(stockOf(linkedId), 3);
+purchases.updateHistory(linked);
+purchases.archive(linked);
+assert.equal(stockOf(linkedId), 3, "repeated save must not re-stock an existing purchase");
+
 let inv = emptyInvoice();
 inv = {
   ...inv,

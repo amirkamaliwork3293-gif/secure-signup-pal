@@ -1,7 +1,8 @@
+import { searchProducts } from "@/lib/search";
 import { AuthGuard } from "@/components/AuthGuard";
 import { RequireActiveSubscription } from "@/components/RequireActiveSubscription";
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useMemo } from "react";
 import { Layout } from "@/components/Layout";
 import { Scanner } from "@/components/Scanner";
 import {
@@ -104,9 +105,8 @@ function ScanPageInner() {
     setSearchQ("");
   };
 
-  const filtered = searchQ.trim()
-    ? allProducts.filter((p) => p.name.includes(searchQ) || p.code.includes(searchQ))
-    : [];
+  const currentInvoice = invoice.getCurrent();
+  const filtered = useMemo(() => searchProducts(allProducts, searchQ), [allProducts, searchQ]);
 
   return (
     <Layout>
@@ -148,10 +148,9 @@ function ScanPageInner() {
           )}
         </div>
         {filtered.length > 0 && (
-          <ul className="mt-2 space-y-1.5">
-            {filtered.slice(0, 6).map((p) => {
-              const current = invoice.getCurrent();
-              const addResult = evaluateInvoiceStockAdd(p, current, 1);
+          <ul className="mt-2 max-h-72 overflow-y-auto space-y-1.5">
+            {filtered.map((p) => {
+              const addResult = evaluateInvoiceStockAdd(p, currentInvoice, 1);
               const hint = productStockHint(p);
               const cannotAdd = !addResult.ok;
               return (
@@ -165,7 +164,7 @@ function ScanPageInner() {
                     <div className="min-w-0 flex-1 text-right">
                       <div className="truncate font-medium">{p.name}</div>
                       <div className="text-xs text-muted-foreground">
-                        {formatToman(p.price)}
+                        {[p.category, p.code, formatToman(p.price)].filter(Boolean).join(" · ")}
                         {cannotAdd && <span className="mr-2 text-destructive">اتمام موجودی</span>}
                         {!cannotAdd && hint.tone === "low" && (
                           <span className="mr-2 text-amber-600">{hint.label}</span>

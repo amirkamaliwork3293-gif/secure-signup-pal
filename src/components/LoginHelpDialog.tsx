@@ -6,12 +6,14 @@
 import { useEffect, useRef, useState } from "react";
 import { HelpCircle, Phone, X } from "lucide-react";
 
+import { useSupportHours, supportSchedule } from "@/lib/support-hours";
+
 const SUPPORT_PHONE = "09138413293";
 
 const FAQ: { q: string; a: string }[] = [
   {
     q: "رمز عبور را فراموش کردم، چیکار کنم؟",
-    a: "برای بازیابی رمز عبور با شماره ۰۹۱۳۸۴۱۳۲۹۳ تماس بگیرید تا حساب شما توسط ادمین بازیابی شود.",
+    a: "برای بازیابی رمز عبور در ساعت پاسخ‌گویی با پشتیبانی تماس بگیرید تا حساب شما توسط ادمین بازیابی شود.",
   },
   {
     q: "این برنامه‌ی حسابداری چه کاری انجام می‌دهد؟",
@@ -36,6 +38,7 @@ const FAQ: { q: string; a: string }[] = [
 ];
 
 export function LoginHelpDialog() {
+  const available = useSupportHours();
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -109,15 +112,15 @@ export function LoginHelpDialog() {
             </div>
 
             <div className="border-t border-border bg-muted/40 px-5 py-3 text-center text-xs">
-              <span className="text-muted-foreground">پشتیبانی: </span>
-              <a
+              <span className="text-muted-foreground">{supportSchedule} </span>
+              {available && <a
                 href={`tel:${SUPPORT_PHONE}`}
                 className="inline-flex items-center gap-1 font-bold text-primary hover:underline"
                 dir="ltr"
               >
                 <Phone className="h-3.5 w-3.5" />
                 {SUPPORT_PHONE}
-              </a>
+              </a>}
             </div>
           </div>
         </div>

@@ -297,3 +297,24 @@ export function namesReferToSamePerson(
   }
   return false;
 }
+
+/** Product codes and model names often differ only in spacing or punctuation. */
+export function searchProducts<T extends { name: string; code?: string; category?: string }>(
+  products: T[], query: string,
+): T[] {
+  const clean = (s: string) => normalizeSearchText(s).replace(/[ـً-ْ]/g, "").replace(/[-_/]+/g, " ");
+  const compact = (s: string) => s.replace(/\s+/g, "");
+  const q = clean(query).trim();
+  if (!q) return [];
+  const key = compact(q);
+  return products.map((product, index) => {
+    const name = clean(product.name);
+    const code = clean(product.code || "");
+    const exact = compact(code) === key || compact(name) === key;
+    const score = exact ? 11000 : scoreSearchFields([name, code, clean(product.category || "")], q);
+    const joined = compact(name).includes(key) || compact(code).includes(key);
+    return { product, index, score: Math.max(score ?? -1, joined ? 7100 : -1) };
+  }).filter(row => row.score >= 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(row => row.product);
+}

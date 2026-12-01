@@ -2,7 +2,7 @@
  * «دستیار هوشمند صوتی» — دکمه‌ی شناور سراسری + شیت پایین.
  *
  * معماری دقیقاً همان ثبت صوتی فاکتور/محصولات است:
- *   - موتور تشخیص گفتار: `createRecognizer()` از ‎@/lib/voice/speech‎ (دست‌نخورده)
+ *   - موتور تشخیص گفتار: `createDictationRecognizer()` از ‎@/lib/voice/speech‎ (دست‌نخورده)
  *   - تحلیل متن: `parseAssistantCommand` از ‎@/lib/voice/assistant-nlu‎ (محلی و قطعی)
  *   - هیچ فراخوانی شبکه/AI در این مسیر وجود ندارد.
  *
@@ -11,7 +11,7 @@
  * تداخل نکند. روی همان دو صفحه، دکمه‌ی شناور هم عمداً نمایش داده نمی‌شود.
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
@@ -64,12 +64,13 @@ import { markAssistantOpened } from "@/lib/onboarding";
 import { generateUniqueCode } from "@/lib/barcode-code";
 import {
   parseAssistantCommand,
+  splitAssistantCommands,
   resolveCustomerTx,
   type AssistantIntent,
   type CustomerLedgerRole,
 } from "@/lib/voice/assistant-nlu";
 import { jalaliDayKey } from "@/lib/reminder-week";
-import { createRecognizer, type Recognizer, type SpeechEngine } from "@/lib/voice/speech";
+import { createDictationRecognizer, type SpeechEngine } from "@/lib/voice/speech";
 import type { ParsedCandidate, ParsedItem } from "@/lib/voice/persian-nlu";
 import { VoiceProductChoices } from "@/components/VoiceProductChoices";
 import type { ParsedProductItem } from "@/lib/voice/product-nlu";
@@ -375,11 +376,6 @@ function DraggableAssistantFab({ raised, onOpen }: { raised: boolean; onOpen: ()
 export function SmartAssistant() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const navigate = useNavigate();
-  const [allProducts] = productsStore.useAll();
-  const [allCustomers] = customersStore.useAll();
-  const [allExpenses] = expensesStore.useAll();
-  const [allLedger] = ledgerStore.useAll();
-  const [history] = invoice.useHistory();
   const [remindersList] = remindersStore.useAll();
   const [appSettings] = settings.useAll();
 
@@ -389,7 +385,7 @@ export function SmartAssistant() {
     appSettings.showRemindersFeature !== false && dueReminderCount(remindersList) > 0;
 
   const [open, setOpen] = useState(false);
-  const recognizerRef = useRef<Recognizer | null>(null);
+  const recognizerRef = useRef<ReturnType<typeof createDictationRecognizer> | null>(null);
   const [engine, setEngine] = useState<SpeechEngine>("none");
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
@@ -402,26 +398,15 @@ export function SmartAssistant() {
   // شناساگر فقط در زمان باز بودن شیت زنده است (جلوگیری از تداخل میکروفون)
   useEffect(() => {
     if (!open) return;
-    const rec = createRecognizer();
+    const rec = createDictationRecognizer();
     recognizerRef.current = rec;
     setEngine(rec.engine);
     if (rec.engine === "none") setManualMode(true);
     return () => {
-      void rec.stop();
+      void rec.cancel();
       recognizerRef.current = null;
     };
   }, [open]);
-
-  const context = useMemo(
-    () => ({
-      products: allProducts,
-      customers: allCustomers,
-      invoices: history,
-      expenses: allExpenses,
-      manualLedger: allLedger,
-    }),
-    [allProducts, allCustomers, history, allExpenses, allLedger],
-  );
 
   // ─── عملیات نوشتن در store (همه با امضای موجود خودِ store) ─────────────────
 
@@ -561,7 +546,7 @@ export function SmartAssistant() {
   };
 
   const openCustomerInvoices = (name: string) => {
-    void recognizerRef.current?.stop();
+    void recognizerRef.current?.cancel();
     setOpen(false);
     setCards([]);
     setTranscript("");
@@ -569,7 +554,7 @@ export function SmartAssistant() {
   };
 
   const openRemindersDay = (at: number) => {
-    void recognizerRef.current?.stop();
+    void recognizerRef.current?.cancel();
     setOpen(false);
     setCards([]);
     setTranscript("");
@@ -960,8 +945,15 @@ export function SmartAssistant() {
     setError(null);
     setTranscript(trimmed);
     try {
-      const intent = parseAssistantCommand(trimmed, context);
-      const next = cardsForIntent(intent);
+      const next = splitAssistantCommands(trimmed).flatMap(command =>
+        cardsForIntent(parseAssistantCommand(command, {
+          products: productsStore.getAll(),
+          customers: customersStore.getAll(),
+          invoices: invoice.getHistory(),
+          expenses: expensesStore.getAll(),
+          manualLedger: ledgerStore.getAll(),
+        })),
+      );
       // دستور بعدی بالای فهرست اضافه می‌شود؛ نتیجه‌های قبلی پاک نمی‌شوند
       setCards((prev) => [...next, ...prev]);
     } catch (e) {
@@ -998,13 +990,12 @@ export function SmartAssistant() {
   };
 
   const stopListening = async () => {
-    setListening(false);
     await recognizerRef.current?.stop();
   };
 
   const closeSheet = () => {
     setListening(false);
-    void recognizerRef.current?.stop();
+    void recognizerRef.current?.cancel();
     setOpen(false);
     setCards([]);
     setTranscript("");
@@ -1020,6 +1011,8 @@ export function SmartAssistant() {
     );
 
   const editManually = (heard: string) => {
+    void recognizerRef.current?.cancel();
+    setListening(false);
     setManualMode(true);
     setManualText(heard);
   };
@@ -1159,11 +1152,15 @@ export function SmartAssistant() {
                   {listening ? <MicOff className="h-9 w-9" /> : <Mic className="h-9 w-9" />}
                 </button>
                 <div className="text-center text-sm font-medium">
-                  {listening ? "در حال شنیدن… دوباره بزنید تا متوقف شود" : "برای صحبت بزنید"}
+                  {listening ? "در حال شنیدن… پس از پایان صحبت، برای پردازش بزنید" : "برای صحبت بزنید؛ بین دو دستور بگویید «دستور بعدی»"}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setManualMode(true)}
+                  onClick={() => {
+              void recognizerRef.current?.cancel();
+              setListening(false);
+              setManualMode(true);
+            }}
                   className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <Keyboard className="h-3.5 w-3.5" />

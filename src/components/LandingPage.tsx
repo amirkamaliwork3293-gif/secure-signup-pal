@@ -4,6 +4,7 @@
  * با رنگ primary موجود. عنصر امضادار: دموی زنده‌نمای «فاکتور با صدا».
  */
 import { useEffect, useId, useMemo, useState } from "react";
+import { useSupportHours, supportSchedule } from "@/lib/support-hours";
 import { Link } from "@tanstack/react-router";
 import { getPublicSettings } from "@/lib/auth.functions";
 import { DEFAULT_PLANS, effectivePrice, isDiscountActive, type PlansConfig, type PlanConfig } from "@/lib/plans";
@@ -213,9 +214,10 @@ export function LandingPage() {
   const videos = content.media.filter((m) => m.type === "video");
   useLandingReveal(`${content.features.length}:${videos.length}:${content.stories.length}`);
 
+  const available = useSupportHours();
   const c = content.contact || {};
   const socials: Array<{ href: string; label: string; icon: LucideIcon }> = [];
-  if (c.phone) socials.push({ href: `tel:${c.phone.replace(/\s+/g, "")}`, label: c.phone, icon: Phone });
+  if (available && c.phone) socials.push({ href: `tel:${c.phone.replace(/\s+/g, "")}`, label: c.phone, icon: Phone });
   if (c.whatsapp)
     socials.push({
       href: `https://wa.me/${c.whatsapp.replace(/[^\d]/g, "")}`,
@@ -257,10 +259,10 @@ export function LandingPage() {
     hasVideos && { id: "videos", label: "ویدیوها" },
     { id: "why-kamix", label: "امکانات" },
     { id: "live-showcase", label: "نمایش زنده" },
-    socials.length > 0 && { id: "contact", label: "تماس" },
+    (c.phone || socials.length > 0) && { id: "contact", label: "تماس" },
   ].filter(Boolean) as { id: string; label: string }[];
 
-  const supportHref = c.phone
+  const supportHref = available && c.phone
     ? `tel:${c.phone.replace(/\s+/g, "")}`
     : c.whatsapp
       ? `https://wa.me/${c.whatsapp.replace(/[^\d]/g, "")}`
@@ -563,14 +565,14 @@ export function LandingPage() {
           </div>
         </section>
 
-        {socials.length > 0 && (
+        {(c.phone || socials.length > 0) && (
           <>
           <LandingDivider />
           <section id="contact" className="lp-reveal mx-auto max-w-6xl scroll-mt-28 px-4 pb-14">
             <div className="rounded-3xl border border-dashed border-primary/30 bg-card p-6 shadow-card sm:p-8">
-              <h3 className="text-center text-xl font-extrabold sm:text-2xl">سوال داری؟ مستقیم زنگ بزن</h3>
+              <h3 className="text-center text-xl font-extrabold sm:text-2xl">تماس با پشتیبانی</h3>
               <p className="lp-body mx-auto mt-1 max-w-md text-center text-xs leading-7 text-muted-foreground sm:text-sm">
-                مثل پشت پیشخوان — مشاوره، خرید یا پشتیبانی، از همین راه‌ها به خودمان می‌رسی.
+                {supportSchedule}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2 sm:gap-3">
                 {socials.map((s, i) => {

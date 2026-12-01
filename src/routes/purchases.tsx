@@ -37,7 +37,7 @@ import {
   type UnitDef,
 } from "@/lib/store";
 import { purchaseLineTotal, purchaseTotals } from "@/lib/invoice-math";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
 import { QtyUnitInput, EntryUnitSwitch } from "@/components/QtyUnitInput";
 import { formatQtyWithUnit } from "@/lib/qty-format";
 import { MoneyInput } from "@/components/MoneyInput";
@@ -295,9 +295,17 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
       (prevTime ? { h: prevTime.h, min: prevTime.min } : { h: 0, min: 0 });
     const newCreatedAt = jalaliToTimestamp(jd.jy, jd.jm, jd.jd, tm.h, tm.min);
     const updated = { ...draft, total, createdAt: newCreatedAt };
-    purchases.updateHistory(updated);
-    setSaved(updated);
-    setDraft(updated);
+    if (draft.items.some(item => !item.name.trim() || !(item.quantity > 0))) {
+      setDateErr("نام و تعداد مثبت برای هر ردیف لازم است.");
+      return;
+    }
+    const result = purchases.updateHistory(updated, saved);
+    if (!result) {
+      setDateErr("فاکتور ذخیره نشد. نسخهٔ تازهٔ فاکتور و وضعیت اتصال را بررسی کنید.");
+      return;
+    }
+    setSaved(result);
+    setDraft(result);
     setEditing(false);
     setAddQuery("");
     setDateErr(null);
@@ -353,7 +361,7 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
   const matchingProducts = useMemo(() => {
     const q = addQuery.trim();
     if (!q) return [] as Product[];
-    return filterAndRankSearch(allProducts, q, (pr) => [pr.name, pr.code]).slice(0, 8);
+    return searchProducts(allProducts, q);
   }, [addQuery, allProducts]);
 
   const printP: Purchase = {
@@ -446,6 +454,13 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
                   <li key={i} className="flex justify-between text-xs text-muted-foreground">
                     <span>
                       {it.name} × {formatQtyWithUnit(it.quantity, it.unit)}
+                      {!allProducts.some(product => product.id === it.productId) && (
+                        <button type="button" className="mr-2 text-primary underline" onClick={e => {
+                          startEdit(e);
+                          setDraft(d => ({ ...d, items: d.items.map((row, index) =>
+                            index === i ? { ...row, productId: "" } : row) }));
+                        }}>بازبینی و افزودن به محصولات</button>
+                      )}
                     </span>
                     <span>{formatToman(purchaseLineTotal(it))}</span>
                   </li>
@@ -766,19 +781,26 @@ export function PurchasesPageInner() {
 
   const matches = useMemo(() => {
     if (!query.trim()) return [] as Product[];
-    return filterAndRankSearch(allProducts, query, (p) => [p.name, p.code]).slice(0, 6);
+    return searchProducts(allProducts, query);
   }, [query, allProducts]);
 
+  const [onlyMissing, setOnlyMissing] = useState(false);
+  const missingPurchases = useMemo(() => {
+    const ids = new Set(allProducts.map(product => product.id));
+    return history.filter(purchase => purchase.items.some(item => !ids.has(item.productId)));
+  }, [allProducts, history]);
+
   const filteredHistory = useMemo(() => {
+    const list = onlyMissing ? missingPurchases : history;
     const q = searchQ.trim();
-    if (!q) return history;
-    return filterAndRankSearch(history, q, (p) => [
+    if (!q) return list;
+    return filterAndRankSearch(list, q, (p) => [
       p.id,
       p.supplierName,
       p.supplierPhone,
       ...p.items.map((i) => i.name),
     ]);
-  }, [history, searchQ]);
+  }, [history, searchQ, onlyMissing, missingPurchases]);
 
   const matchingCustomers = useMemo(() => {
     const q = customerQuery.trim();
@@ -898,7 +920,7 @@ export function PurchasesPageInner() {
       paymentMethod === "credit"
         ? Math.min(total, Math.max(0, Math.round(paidAmount || 0)))
         : undefined;
-    purchases.archive(
+    const archived = purchases.archive(
       {
         ...draft,
         createdAt,
@@ -915,6 +937,10 @@ export function PurchasesPageInner() {
       },
       { keepCreatedAt: true },
     );
+    if (!archived) {
+      alert("فاکتور ذخیره نشد. وضعیت اتصال و دسترسی را بررسی کنید.");
+      return;
+    }
     setDraft(emptyPurchase());
     setSupplierName("");
     setSupplierPhone("");
@@ -976,7 +1002,7 @@ export function PurchasesPageInner() {
           )}
         </div>
         {matches.length > 0 && (
-          <ul className="mt-2 divide-y divide-border overflow-hidden rounded-xl border border-border">
+          <ul className="mt-2 max-h-64 divide-y divide-border overflow-y-auto rounded-xl border border-border">
             {matches.map((p) => (
               <li key={p.id}>
                 <button
@@ -1275,6 +1301,13 @@ export function PurchasesPageInner() {
                   </button>
                 )}
               </div>
+            )}
+
+            {(missingPurchases.length > 0 || onlyMissing) && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={onlyMissing} onChange={e => setOnlyMissing(e.target.checked)} />
+                فاکتورهای دارای کالای خارج از فهرست محصولات ({formatNumber(missingPurchases.length)})
+              </label>
             )}
 
             {history.length === 0 && (

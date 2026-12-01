@@ -84,3 +84,12 @@ function names(list) {
 }
 
 console.log("search ranking ok", names(filterAndRankSearch(products, "گلس آیفون", (p) => [p.name])));
+
+const { searchProducts } = await import("../src/lib/search.ts");
+const models = Array.from({ length: 14 }, (_, i) => ({
+  id: i, name: "گوشی سامسونگ A-" + i, code: "ABC-" + i, category: "موبایل",
+}));
+assert.equal(searchProducts(models, "سامسونگ").length, 14);
+assert.equal(searchProducts(models, "a۱۳")[0].id, 13);
+assert.equal(searchProducts(models, "abc ۱۳")[0].id, 13);
+assert.equal(searchProducts(models, "موبايل").length, 14);

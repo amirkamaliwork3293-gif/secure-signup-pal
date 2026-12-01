@@ -43,7 +43,7 @@ import {
   invoiceCustomerDebt,
 } from "@/lib/invoice-math";
 import { checkoutFields, normalizeTemplate, type InvoiceTemplate } from "@/lib/invoice-template";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
 import {
   Minus,
   Plus,
@@ -599,9 +599,7 @@ export function InvoiceWorkspace() {
     setShowManualItem(false);
   };
 
-  const filtered = searchQ.trim()
-    ? filterAndRankSearch(allProducts, searchQ, (p) => [p.name, p.code])
-    : [];
+  const filtered = useMemo(() => searchProducts(allProducts, searchQ), [allProducts, searchQ]);
 
   return (
     <Layout>
@@ -773,6 +771,7 @@ export function InvoiceWorkspace() {
                     >
                       <span className="min-w-0 flex-1 text-right">
                         <span className="block truncate font-medium text-foreground">{p.name}</span>
+                        <small className="block text-muted-foreground">{[p.category, p.code].filter(Boolean).join(" · ")}</small>
                         {(cannotAdd || hint.tone) && (
                           <span
                             className={`block text-[11px] ${

@@ -4,7 +4,8 @@
  * (alias @ از tsconfig خوانده می‌شود اگر tsx آن را بفهمد؛ در غیر این صورت vite-node)
  */
 
-import { parseAssistantCommand, type AssistantContext } from "../src/lib/voice/assistant-nlu";
+import assert from "node:assert/strict";
+import { splitAssistantCommands, parseAssistantCommand, type AssistantContext } from "../src/lib/voice/assistant-nlu";
 import type { Customer, Expense, Invoice, Product } from "../src/lib/store";
 import { toJalali } from "../src/lib/store";
 
@@ -384,3 +385,8 @@ assertOpenReminders("برنامه ۲۰ شهریور", { jd: 20, jm: 6 });
 assertOpenReminders("برنامه های بیست شهریور", { jd: 20, jm: 6 });
 
 console.log("answer checks passed");
+
+
+const separate = splitAssistantCommands("لطفا دو تا نون دستور بعدی برنامه امروز");
+assert.deepEqual(separate.map(text => parseAssistantCommand(text, ctx).kind), ["invoice_item", "open_reminders"]);
+assert.equal(parseAssistantCommand("دو تا نون اضافه نکن", ctx).kind, "unknown");

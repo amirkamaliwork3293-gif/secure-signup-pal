@@ -29,7 +29,7 @@ import {
   type VoiceCustomerHit,
 } from "@/lib/voice/invoice-customer";
 import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
-import { createRecognizer, type Recognizer, type SpeechEngine } from "@/lib/voice/speech";
+import { createDictationRecognizer, type SpeechEngine } from "@/lib/voice/speech";
 import { parseVoiceInvoiceLLM } from "@/lib/api/voice.functions";
 import { InvoicePreviewModal } from "@/components/InvoicePreviewModal";
 import { VoiceProductChoices } from "@/components/VoiceProductChoices";
@@ -82,7 +82,7 @@ function VoicePageInner() {
   const [allProducts] = products.useAll();
   const [allCustomers] = customers.useAll();
   const [inv, setInv] = invoice.useCurrent();
-  const recognizerRef = useRef<Recognizer | null>(null);
+  const recognizerRef = useRef<ReturnType<typeof createDictationRecognizer> | null>(null);
   const [engine, setEngine] = useState<SpeechEngine>("none");
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
@@ -99,7 +99,7 @@ function VoicePageInner() {
   const [capInfo, setCapInfo] = useState<{ native: boolean; plugins: string[] } | null>(null);
 
   useEffect(() => {
-    const rec = createRecognizer();
+    const rec = createDictationRecognizer();
     recognizerRef.current = rec;
     setEngine(rec.engine);
     if (rec.engine === "none") setManualMode(true);
@@ -130,7 +130,7 @@ function VoicePageInner() {
     }
 
     return () => {
-      void rec.stop();
+      void rec.cancel();
     };
   }, []);
 
@@ -342,7 +342,7 @@ function VoicePageInner() {
         ];
       }
 
-      setResults(resolved);
+      setResults(previous => [...resolved, ...previous]);
     } catch (e) {
       console.error(e);
       setError("در تحلیل گفتار خطایی رخ داد. لطفاً دوباره بگویید یا متن را دستی وارد کنید.");
@@ -354,7 +354,6 @@ function VoicePageInner() {
     if (!rec) return;
     setError(null);
     setNotice(null);
-    setResults([]);
     setCustomerChoices([]);
     setTranscript("");
     setListening(true);
@@ -380,7 +379,6 @@ function VoicePageInner() {
   };
 
   const stopListening = async () => {
-    setListening(false);
     await recognizerRef.current?.stop();
   };
 
@@ -442,11 +440,15 @@ function VoicePageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… دوباره بزنید تا متوقف شود" : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… پس از پایان صحبت، برای پردازش بزنید" : "برای صحبت بزنید"}
           </div>
           <button
             type="button"
-            onClick={() => setManualMode(true)}
+            onClick={() => {
+              void recognizerRef.current?.cancel();
+              setListening(false);
+              setManualMode(true);
+            }}
             className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             <Keyboard className="h-3.5 w-3.5" />

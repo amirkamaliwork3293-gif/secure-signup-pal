@@ -47,7 +47,7 @@ import { authUserId } from "@/lib/subscription-access";
 import { useSubscriptionAccess } from "@/components/SubscriptionAccess";
 import { requireOnlineWrite } from "@/lib/online-status";
 import { invoiceTotals } from "@/lib/invoice-math";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
 import { openExternal, shareText, toIntlPhone, telHref } from "@/lib/openExternal";
 import { isWebView } from "@/lib/isWebView";
 import { JalaliDateSelect } from "@/components/JalaliPickers";
@@ -2185,7 +2185,7 @@ function CustomerInvoiceModal({ customer, onClose }: { customer: Customer; onClo
   );
 
   const matches = searchQ.trim()
-    ? filterAndRankSearch(allProducts, searchQ, (p) => [p.name, p.code]).slice(0, 8)
+    ? searchProducts(allProducts, searchQ)
     : [];
 
   const addFromSearch = (p: Product) => {

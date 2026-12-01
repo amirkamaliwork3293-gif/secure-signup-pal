@@ -44,7 +44,7 @@ import {
   withSyncedChequeFields,
   invoiceCustomerDebt,
 } from "@/lib/invoice-math";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
 import { JalaliDateSelect, TimeSelect } from "@/components/JalaliPickers";
 import { ChequeEditor, emptyCheque } from "@/components/ChequeEditor";
 import { QuantityStepper } from "@/components/QuantityStepper";
@@ -319,7 +319,7 @@ function InvoiceCard({ inv: initialInv }: { inv: Invoice }) {
   const matchingProducts = useMemo(() => {
     const q = addQuery.trim();
     if (!q) return [] as Product[];
-    return filterAndRankSearch(allProducts, q, (p) => [p.name, p.code]).slice(0, 8);
+    return searchProducts(allProducts, q);
   }, [addQuery, allProducts]);
 
   // فاکتور آماده برای InvoiceActions (با shopName/آدرس/تلفن)

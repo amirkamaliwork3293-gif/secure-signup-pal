@@ -103,7 +103,7 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
     }
   }
 
-  async function direct(url: string, init: RequestInit | undefined): Promise<Response> {
+  async function timedFetch(url: string, init: RequestInit | undefined): Promise<Response> {
     const ctrl = new AbortController();
     const callerSignal = init?.signal;
     const onAbort = () => ctrl.abort(callerSignal?.reason);
@@ -111,13 +111,21 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
       if (callerSignal.aborted) ctrl.abort(callerSignal.reason);
       else callerSignal.addEventListener("abort", onAbort, { once: true });
     }
-    // مهلت فقط تا رسیدن سرآیند پاسخ؛ خواندن بدنه را قطع نمی‌کند.
+    const tokenRequest = new URL(url).pathname.endsWith("/auth/v1/token");
     const timer = setTimeout(
       () => ctrl.abort(new Error("supabase-direct-timeout")),
       isRefreshTokenRequest(url) ? refreshDirectTimeoutMs : directTimeoutMs,
     );
     try {
-      return await baseFetch(url, { ...init, signal: ctrl.signal });
+      const response = await baseFetch(url, { ...init, signal: ctrl.signal });
+      // Token responses are small. Keep the deadline active until the JSON body arrives.
+      if (!tokenRequest || !response.body) return response;
+      const body = await response.arrayBuffer();
+      return new Response(body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
     } finally {
       clearTimeout(timer);
       callerSignal?.removeEventListener("abort", onAbort);
@@ -134,13 +142,22 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
     }
     const viaProxy = proxyBase.replace(/\/+$/, "") + url.slice(supabaseUrl.length);
 
+    const tokenRequest = new URL(url).pathname === "/auth/v1/token";
+    const fallbackFetch = tokenRequest ? timedFetch : baseFetch;
+    const passwordLogin = tokenRequest && new URL(url).searchParams.get("grant_type") === "password";
+    function gatewayFailure(response: Response) {
+      return passwordLogin && [502, 503, 504].includes(response.status);
+    }
+
     if (proxyUntil() > now()) {
       try {
-        return await baseFetch(viaProxy, init);
+        const res = await fallbackFetch(viaProxy, init);
+        if (gatewayFailure(res)) throw new Error("login-gateway-unavailable");
+        return res;
       } catch (proxyError) {
         if (init?.signal?.aborted) throw proxyError;
         // شاید خود سایت در دسترس نیست ولی سوپابیس هست
-        const res = await baseFetch(url, init).catch(() => {
+        const res = await fallbackFetch(url, init).catch(() => {
           throw proxyError;
         });
         backToDirect();
@@ -149,11 +166,13 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
     }
 
     try {
-      return await direct(url, init);
+      const res = await timedFetch(url, init);
+      if (gatewayFailure(res)) throw new Error("login-gateway-unavailable");
+      return res;
     } catch (directError) {
       if (init?.signal?.aborted) throw directError;
       try {
-        const res = await baseFetch(viaProxy, init);
+        const res = await fallbackFetch(viaProxy, init);
         useProxyForAWhile();
         return res;
       } catch {

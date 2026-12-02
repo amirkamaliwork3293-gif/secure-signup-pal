@@ -41,6 +41,7 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
   const adminLogin = useServerFn(verifyAdminLogin);
 
   const handleSubmit = async () => {
+    if (loading) return;
     setError("");
     const u = username.trim();
     if (!u || !password) { setError("یوزرنیم و رمز عبور را وارد کنید."); return; }
@@ -67,21 +68,27 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
       return;
     }
 
-    // Regular user login
-    const { error: err } = await supabase.auth.signInWithPassword({
-      email: toEmail(u),
-      password,
-    });
-    if (err) {
-      setError(
-        err.message.includes("Invalid login")
-          ? "یوزرنیم یا رمز عبور اشتباه است."
-          : err.message,
-      );
-    } else {
-      navigate({ to: "/" });
+    const connectionError = "ارتباط با سرویس ورود کامل نشد. چند لحظه بعد دوباره تلاش کنید.";
+    try {
+      const { error: err } = await supabase.auth.signInWithPassword({
+        email: toEmail(u),
+        password,
+      });
+      if (err) {
+        if (err.message.includes("Invalid login")) {
+          setError("یوزرنیم یا رمز عبور اشتباه است.");
+        } else {
+          setError(err.name === "AuthRetryableFetchError" || /timeout|failed to fetch/i.test(err.message)
+            ? connectionError : err.message);
+        }
+        return;
+      }
+      await navigate({ to: "/" });
+    } catch {
+      setError(connectionError);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (

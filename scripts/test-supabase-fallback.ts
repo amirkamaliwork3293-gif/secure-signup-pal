@@ -296,3 +296,25 @@ for (const path of ["/sb/", "/sb/pg/query", "/sb/../admin", "/sb/realtime/v1/web
 }
 
 console.log("test-supabase-fallback: ok");
+
+// A stalled token response (including a stall after headers) must release the login.
+{
+  const { fn, calls } = fakeFetch(async (_url, init) => new Response(new ReadableStream({
+    start(controller) {
+      init?.signal?.addEventListener("abort", () => controller.error(new Error("timeout")));
+    },
+  })));
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn, directTimeoutMs: 20 });
+  await assert.rejects(f(SB + "/auth/v1/token?grant_type=password"), /timeout/);
+  assert.equal(calls.length, 2);
+}
+
+for (const status of [400, 429, 504]) {
+  const { fn, calls } = fakeFetch(async url =>
+    url.startsWith(SB) ? new Response("direct", { status }) : new Response("proxy")
+  );
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn });
+  const response = await f(SB + "/auth/v1/token?grant_type=password", { method: "POST" });
+  assert.equal(response.status, status === 504 ? 200 : status);
+  assert.equal(calls.length, status === 504 ? 2 : 1);
+}

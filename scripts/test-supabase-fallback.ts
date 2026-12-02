@@ -129,7 +129,7 @@ const failDirect = (url: string) =>
       ? new Promise((_, reject) =>
           init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))),
         )
-      : Promise.resolve(new Response("via-proxy")),
+      : Promise.resolve(new Response("via-proxy", { headers: { "content-type": "application/json" } })),
   );
   const f = createFallbackFetch({
     supabaseUrl: SB,
@@ -318,3 +318,110 @@ for (const status of [400, 429, 504]) {
   assert.equal(response.status, status === 504 ? 200 : status);
   assert.equal(calls.length, status === 504 ? 2 : 1);
 }
+
+// ── Token refresh: answers that must not sign the device out ──
+// supabase-js deletes the saved session on any non-5xx refresh error. A 429 (every proxied
+// user shares our server's IP for Supabase's per-IP limit) or a non-JSON page (filtering,
+// captive portal) must count as "no answer", not as "token rejected".
+const REFRESH = SB + "/auth/v1/token?grant_type=refresh_token";
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const html = (status: number) =>
+  new Response("<html>blocked</html>", { status, headers: { "content-type": "text/html" } });
+
+// direct 429 → proxy answers → used, and no 30-minute sticky proxy (Supabase is reachable)
+{
+  const { fn, calls } = fakeFetch(async (url) =>
+    url.startsWith(SB) ? json(429, { code: "over_request_rate_limit" }) : json(200, { access_token: "new" }),
+  );
+  const storage = memoryStorage();
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn, storage });
+  const res = await f(REFRESH, { method: "POST", body: "{}" });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(storage.m.get(PROXY_UNTIL_KEY), undefined);
+}
+
+// direct block page (200 HTML) → proxy answers → used, and proxy becomes sticky
+{
+  const { fn } = fakeFetch(async (url) => (url.startsWith(SB) ? html(200) : json(200, { access_token: "new" })));
+  const storage = memoryStorage();
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn, storage });
+  assert.equal((await f(REFRESH, { method: "POST", body: "{}" })).status, 200);
+  assert.ok(storage.m.get(PROXY_UNTIL_KEY));
+}
+
+// both routes give no usable answer → throws (network-style), never hands supabase-js a 429/HTML
+for (const bad of [() => json(429, { code: "over_request_rate_limit" }), () => html(403)]) {
+  const { fn } = fakeFetch(async () => bad());
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn });
+  await assert.rejects(f(REFRESH, { method: "POST", body: "{}" }), /no-usable-answer/);
+}
+
+// sticky proxy returns 429 → direct tried and used
+{
+  const { fn, calls } = fakeFetch(async (url) =>
+    url.startsWith(PROXY) ? json(429, {}) : json(200, { access_token: "new" }),
+  );
+  const storage = memoryStorage();
+  storage.setItem(PROXY_UNTIL_KEY, String(Date.now() + PROXY_STICKY_MS));
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn, storage });
+  assert.equal((await f(REFRESH, { method: "POST", body: "{}" })).status, 200);
+  assert.equal(calls.length, 2);
+}
+
+// a genuine rejection (JSON 400) still reaches supabase-js untouched, on the first route
+{
+  const { fn, calls } = fakeFetch(async () => json(400, { code: "refresh_token_not_found" }));
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn });
+  assert.equal((await f(REFRESH, { method: "POST", body: "{}" })).status, 400);
+  assert.equal(calls.length, 1);
+}
+
+// non-refresh requests are untouched (a 429 on REST is the caller's business)
+{
+  const { fn, calls } = fakeFetch(async () => json(429, {}));
+  const f = createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn });
+  assert.equal((await f(`${SB}/rest/v1/user_data`)).status, 429);
+  assert.equal(calls.length, 1);
+}
+
+// End to end with real supabase-js: an expired session survives 429/HTML, dies on a real rejection.
+{
+  const { createClient } = await import("@supabase/supabase-js");
+  const STORAGE_KEY = "sb-abc-auth-token";
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const exp = Math.floor(Date.now() / 1000) - 60; // access token already expired
+  const accessToken = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: "u1", exp, role: "authenticated" })}.sig`;
+  const stored = JSON.stringify({
+    access_token: accessToken,
+    refresh_token: "rt-1",
+    token_type: "bearer",
+    expires_in: 3600,
+    expires_at: exp,
+    user: { id: "u1", aud: "authenticated", role: "authenticated", app_metadata: {}, user_metadata: {}, created_at: "" },
+  });
+
+  async function sessionSurvives(answer: () => Response): Promise<boolean> {
+    const mem = memoryStorage();
+    mem.setItem(STORAGE_KEY, stored);
+    const { fn } = fakeFetch(async () => answer());
+    const client = createClient(SB, "anon-key", {
+      global: { fetch: createFallbackFetch({ supabaseUrl: SB, proxyBase: () => PROXY, baseFetch: fn }) },
+      auth: { storage: mem, storageKey: STORAGE_KEY, persistSession: true, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+    await client.auth.getSession();
+    return mem.getItem(STORAGE_KEY) !== null;
+  }
+
+  assert.equal(await sessionSurvives(() => json(429, { code: "over_request_rate_limit" })), true, "429 kept session");
+  assert.equal(await sessionSurvives(() => html(403)), true, "block page kept session");
+  assert.equal(await sessionSurvives(() => html(200)), true, "200 HTML kept session");
+  assert.equal(
+    await sessionSurvives(() => json(400, { code: "refresh_token_not_found", msg: "Invalid Refresh Token" })),
+    false,
+    "real rejection still signs out",
+  );
+}
+
+console.log("test-supabase-fallback refresh guard: ok");

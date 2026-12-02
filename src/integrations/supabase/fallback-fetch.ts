@@ -31,6 +31,31 @@ export const REFRESH_DIRECT_TIMEOUT_MS = 6_000;
 function isRefreshTokenRequest(url: string): boolean {
   return url.includes("/auth/v1/token") && url.includes("grant_type=refresh_token");
 }
+
+/**
+ * پاسخی به تازه‌سازی توکن که نباید به supabase-js برسد.
+ *
+ * supabase-js با هر خطای غیر 5xx در تازه‌سازی (اگر توکن دسترسی هم منقضی شده باشد)
+ * نشست را از دستگاه پاک می‌کند و نوار قرمز «ارتباط این دستگاه با حساب قطع شده»
+ * می‌آید، در حالی که توکن سالم است. دو منبع رایج این پاسخ‌ها:
+ *   • 429: سوپابیس سقف تازه‌سازی را برای هر IP می‌گذارد و همهٔ کاربرانی که از
+ *     مسیر جایگزین (/sb) می‌آیند با یک IP (سرور خودمان) دیده می‌شوند.
+ *   • صفحهٔ غیر JSON: صفحهٔ فیلتر، پورتال وای‌فای، یا خطای CDN.
+ * این‌ها «بی‌جواب» حساب می‌شوند: مسیر دیگر امتحان می‌شود و اگر آن هم جواب نداد
+ * خطای شبکه پرتاب می‌شود؛ supabase-js آن را موقت می‌داند، نشست را نگه می‌دارد و بعداً
+ * دوباره تلاش می‌کند. ردّ واقعی توکن از سوپابیس (JSON با کد 4xx) دست‌نخورده می‌رسد.
+ */
+function isUntrustedRefreshAnswer(res: Response): boolean {
+  if (res.status >= 500) return false; // supabase-js خودش 5xx را موقت می‌داند
+  if (res.status === 429) return true;
+  return !(res.headers.get("content-type") || "").toLowerCase().includes("json");
+}
+
+class NoUsableAnswerError extends Error {
+  constructor(readonly status: number) {
+    super(`supabase-no-usable-answer-${status}`);
+  }
+}
 export const PROXY_UNTIL_KEY = "kamix.sbProxyUntil.v1";
 
 type FetchFn = typeof fetch;
@@ -145,13 +170,21 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
     const tokenRequest = new URL(url).pathname === "/auth/v1/token";
     const fallbackFetch = tokenRequest ? timedFetch : baseFetch;
     const passwordLogin = tokenRequest && new URL(url).searchParams.get("grant_type") === "password";
+    const refresh = isRefreshTokenRequest(url);
     function gatewayFailure(response: Response) {
       return passwordLogin && [502, 503, 504].includes(response.status);
+    }
+    /** پاسخ تازه‌سازی که نباید نشست را باطل کند → مثل قطعی رفتار می‌شود */
+    function requireUsable(response: Response): Response {
+      if (refresh && isUntrustedRefreshAnswer(response)) {
+        throw new NoUsableAnswerError(response.status);
+      }
+      return response;
     }
 
     if (proxyUntil() > now()) {
       try {
-        const res = await fallbackFetch(viaProxy, init);
+        const res = requireUsable(await fallbackFetch(viaProxy, init));
         if (gatewayFailure(res)) throw new Error("login-gateway-unavailable");
         return res;
       } catch (proxyError) {
@@ -160,24 +193,29 @@ export function createFallbackFetch(opts: FallbackFetchOptions): FetchFn {
         const res = await fallbackFetch(url, init).catch(() => {
           throw proxyError;
         });
+        requireUsable(res);
         backToDirect();
         return res;
       }
     }
 
     try {
-      const res = await timedFetch(url, init);
+      const res = requireUsable(await timedFetch(url, init));
       if (gatewayFailure(res)) throw new Error("login-gateway-unavailable");
       return res;
     } catch (directError) {
       if (init?.signal?.aborted) throw directError;
+      let res: Response;
       try {
-        const res = await fallbackFetch(viaProxy, init);
-        useProxyForAWhile();
-        return res;
+        res = await fallbackFetch(viaProxy, init);
       } catch {
         throw directError; // واقعاً آفلاین — همان خطای اصلی
       }
+      requireUsable(res);
+      // 429 مستقیم یعنی سوپابیس در دسترس است؛ دلیلی برای ۳۰ دقیقه پروکسی نیست
+      const directRateLimited = directError instanceof NoUsableAnswerError && directError.status === 429;
+      if (!directRateLimited) useProxyForAWhile();
+      return res;
     }
   };
 }

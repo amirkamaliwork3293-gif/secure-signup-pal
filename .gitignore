@@ -39,3 +39,4 @@ __pycache__/
 !.env.example
 !.env.production
 .dev.vars
+.liara-build

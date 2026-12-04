@@ -1,71 +1,81 @@
 .kx-counter {
-  max-width: 72rem;
-  margin: 0 auto;
-  padding-inline: 1rem;
-  scroll-margin-top: 6rem;
+  min-height: 165svh;
+  scroll-margin-top: 5rem;
+  color: #102851;
+  background: #fff;
 }
-.kx-stage { padding-block: 1.5rem; text-align: center; }
-.kx-stage h2 { font-size: clamp(1.55rem, 3vw, 2.45rem); margin: 0 0 1.2rem; }
-.kx-display {
-  --card: min(76vw, 420px);
-  position: relative;
+.kx-stage {
+  position: sticky;
+  top: clamp(4rem, 11svh, 7rem);
+  margin: auto;
+  max-width: 82rem;
+  padding: clamp(1rem, 3svh, 2rem) 0;
+  text-align: center;
+}
+.kx-stage h2 { margin: 0; font-size: clamp(1.7rem, 4vw, 3rem); line-height: 1.45; }
+.kx-stage h2 em { color: #125add; font-style: normal; }
+.kx-scene {
   isolation: isolate;
+  position: relative;
+  height: clamp(225px, min(46vw, 53svh), 455px);
   overflow: clip;
-  border: 1px solid #d6cfbf;
-  border-radius: 1.6rem;
-  color: var(--lp-ink);
-  background: radial-gradient(ellipse at 38% 30%, #fffdfa, transparent 70%), var(--lp-paper);
-  padding-block: 1rem;
+  touch-action: pan-y pinch-zoom;
+  background: radial-gradient(ellipse at 50% 80%, #dfedff 0%, #f6faff 35%, transparent 68%);
 }
-.kx-shelf {
+.kx-disc {
   position: absolute;
-  inset: auto -2% calc(9rem + 4px);
-  height: 23%;
-  background: linear-gradient(175deg, #d6cebc, #eee8d9 83%);
-  border-block: 1px solid #c9c0ad;
-  box-shadow: 0 5px #cdc4b1, 0 7px 8px #43381824;
-  transform: skewY(-1deg);
-  z-index: -1;
+  inset: auto 3% 6%;
+  height: 36%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 45% 21%, white 18%, #eff6fd 62%, #d7e5fa 90%);
+  border: 1px solid #d4e4f7;
+  box-shadow: 0 2px 0 #fff, 0 5px 0 #b5cbe6, 0 8px 0 #779bc8, 0 17px 18px -8px #46679866;
 }
-.kx-rail {
-  display: flex;
-  overflow-x: auto;
-  scroll-snap-type: x mandatory;
-  scrollbar-width: none;
-  padding-block: .5rem;
-  align-items: end;
+.kx-disc::before {
+  content: "";
+  position: absolute;
+  inset: 5% 2%;
+  border-radius: inherit;
+  border: 1px solid #fff;
 }
-.kx-rail::before, .kx-rail::after { content: ""; flex: 0 0 calc((100% - var(--card)) / 2); }
-.kx-slide { flex: 0 0 var(--card); scroll-snap-align: center; }
-.kx-slide img { display: block; width: 100%; aspect-ratio: 580 / 420; height: auto; object-fit: contain; }
-.kx-slide:not([data-active="true"]) img { transform: translateY(-4%) scale(.84); opacity: .7; }
-.kx-slide img { transition: transform .32s ease, opacity .32s ease; }
-.kx-caption { padding: .9rem .5rem 0; min-height: 5.7rem; }
-.kx-caption h3 { font-size: clamp(1.2rem, 2.4vw, 1.7rem); margin: 0; }
-.kx-caption p { margin: .25rem 0 0; font-size: 1rem; line-height: 1.7; }
-.kx-controls { display: flex; align-items: center; justify-content: center; gap: .9rem; }
-.kx-controls button { border-radius: 50%; width: 44px; height: 44px; background: var(--lp-ink); color: white; font: 1.3rem system-ui; cursor: pointer; }
-.kx-controls button[aria-disabled="true"] { background: #d6d1c6; color: #58564f; cursor: default; }
-.kx-controls span { min-width: 3rem; font-variant-numeric: tabular-nums; }
-.kx-display :focus-visible { outline: 3px solid #255288; outline-offset: -3px; }
-@media (min-width: 900px) and (min-height: 620px) {
-  .kx-counter { min-height: 210svh; }
-  .kx-stage { position: sticky; top: max(4.5rem, calc((100svh - 550px) / 2)); }
-  .kx-rail { position: relative; display: block; overflow: clip; height: clamp(205px, 36svh, 325px); }
-  .kx-slide { position: absolute; inset: 0; margin: auto; width: min(53%, 540px); transition: transform .38s ease, opacity .38s ease; transform: translateX(calc(var(--offset) * -92%)) scale(.7); opacity: .55; }
-  .kx-slide[data-active="true"] { transform: none; opacity: 1; z-index: 1; }
-  .kx-slide img { height: 100%; }
-  .kx-slide:not([data-active="true"]) img { transform: none; opacity: 1; }
+.kx-object {
+  width: min(56%, 350px, 42svh);
+  aspect-ratio: 1;
+  position: absolute;
+  left: 50%;
+  bottom: 12%;
+  transform-origin: center bottom;
+  transition: transform .72s cubic-bezier(.22,.72,.19,1), opacity .55s;
+  pointer-events: none;
 }
-@media (prefers-reduced-motion: reduce) {
-  .kx-slide, .kx-slide img { transition: none; }
-  .kx-slide:not([data-active="true"]) img { transform: none; opacity: 1; }
+.kx-object::before {
+  content: "";
+  position: absolute;
+  bottom: -1%;
+  left: 10%;
+  width: 80%;
+  height: 8%;
+  background: radial-gradient(ellipse, #1d458f58, #3667a726 40%, transparent 72%);
 }
-@media (max-width: 899px), (max-height: 619px) {
-  .kx-display { --card: min(53vw, 314px); }
-  .kx-slide img { width: 149%; max-width: none; margin-inline: -24.5%; }
+.kx-object img { position: relative; display: block; width: 100%; height: 100%; object-fit: contain; }
+.kx-object[data-slot="0"] { transform: translateX(-50%); z-index: 4; }
+.kx-object[data-slot="1"] { transform: translate(-143%, -16%) scale(.66); z-index: 3; opacity: .8; }
+.kx-object[data-slot="2"] { transform: translate(-90%, -27%) scale(.43); z-index: 1; opacity: .42; }
+.kx-object[data-slot="3"] { transform: translate(43%, -16%) scale(.66); z-index: 2; opacity: .8; }
+.kx-caption { margin: .4rem auto 0; padding-inline: .5rem; }
+.kx-caption h3 { margin: 0; font-size: clamp(1.35rem, 2.4vw, 2rem); }
+.kx-caption p { margin: .25rem 0 0; font-size: clamp(.95rem, 1.4vw, 1.15rem); line-height: 1.8; color: #40597c; }
+.kx-status, .kx-dots { display: flex; justify-content: center; align-items: center; gap: .42rem; }
+.kx-status { height: 44px; margin-top: .2rem; }
+.kx-dots i { width: 7px; height: 7px; border-radius: 50%; background: #b6c8df; }
+.kx-dots i[data-current="true"] { background: #165acd; box-shadow: 0 0 0 3px #e2edff; }
+.kx-status button { width: 44px; height: 44px; background: transparent; color: #43618a; font: bold 1.1rem system-ui; cursor: pointer; }
+.kx-stage :focus-visible { outline: 2px solid #2464ce; outline-offset: -2px; }
+@media (max-width: 700px) {
+  .kx-object[data-slot="1"] { transform: translate(-122%, -17%) scale(.54); }
+  .kx-object[data-slot="3"] { transform: translate(22%, -17%) scale(.54); }
 }
-@media (min-width: 900px) and (min-height: 620px) and (prefers-reduced-motion: reduce) {
-  .kx-slide { visibility: hidden; transform: none; }
-  .kx-slide[data-active="true"] { visibility: visible; }
-}
+@media (prefers-reduced-motion: reduce) { .kx-object { transition: none; } }
+.kx-status button { border: 0; display: grid; place-items: center; }
+.kx-pause { width: 9px; height: 12px; border-inline: 3px solid currentColor; }
+.kx-play { width: 0; height: 0; border-block: 6px solid transparent; border-left: 9px solid currentColor; }

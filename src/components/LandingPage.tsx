@@ -420,6 +420,9 @@ export function LandingPage() {
           </>
         )}
 
+        <LandingDivider />
+        <LiveFeatureShowcase />
+
         {hasVideos && (
           <>
             <LandingDivider />
@@ -507,12 +510,6 @@ export function LandingPage() {
             })}
           </div>
         </section>
-
-        <LandingDivider />
-
-        <div className="lp-reveal">
-          <LiveFeatureShowcase />
-        </div>
 
         {hasPricing && (
           <>

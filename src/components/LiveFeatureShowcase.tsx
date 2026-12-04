@@ -74,15 +74,20 @@ export function LiveFeatureShowcase() {
   }, [active, visible, paused, reduced, focused]);
 
   return (
-    <section id="live-showcase" className="kx-counter" ref={section} aria-labelledby="counter-title" dir="rtl">
+    <section id="counter-showcase" className="kx-counter" ref={section} aria-labelledby="counter-title" dir="rtl">
       <div className="kx-stage" ref={stage} onFocus={() => setFocused(true)}
         onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setFocused(false); }}>
-        <h2 id="counter-title">روی پیشخوان <em>کامیکس</em></h2>
-        <div className="kx-scene" role="group" tabIndex={0} aria-label="قابلیت‌های کامیکس؛ مرور با کلیدهای جهت‌نما"
+        <h2 id="counter-title">قابلیت‌هایی که <em>کامیکس</em> را متمایز می‌کند</h2>
+        <div className="kx-scene" role="button" tabIndex={0} aria-label="نمایش قابلیت بعدی کامیکس"
+          onMouseDown={e => e.preventDefault()}
+          onClick={e => {
+            if (!("pointerType" in e.nativeEvent) || e.nativeEvent.pointerType !== "touch")
+              setActive(current => wrap(current + 1));
+          }}
           onKeyDown={e => {
-            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+            if (!["ArrowLeft", "ArrowRight", "Enter", " "].includes(e.key)) return;
             e.preventDefault();
-            setActive(current => wrap(current + (e.key === "ArrowLeft" ? 1 : -1)));
+            setActive(current => wrap(current + (e.key === "ArrowRight" ? -1 : 1)));
           }}
           onTouchStart={e => { touch.current = [e.touches[0].clientX, e.touches[0].clientY]; }}
           onTouchCancel={() => { touch.current = null; }}
@@ -100,7 +105,7 @@ export function LiveFeatureShowcase() {
               <img alt="" width="720" height="720" decoding="async" fetchPriority="low"
                 src={imagesReady ? `/counter/${id}-420.webp` : undefined}
                 srcSet={imagesReady ? `/counter/${id}-420.webp 420w, /counter/${id}-720.webp 720w` : undefined}
-                sizes="(max-width: 700px) 56vw, 350px" />
+                sizes="(max-width: 700px) 50vw, 350px" />
             </div>
           ))}
         </div>

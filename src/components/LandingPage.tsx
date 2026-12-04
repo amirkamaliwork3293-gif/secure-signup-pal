@@ -35,6 +35,7 @@ import {
   Mic,
   type LucideIcon,
 } from "lucide-react";
+import { LivePhoneShowcase } from "@/components/LivePhoneShowcase";
 import { LiveFeatureShowcase } from "@/components/LiveFeatureShowcase";
 import { StoriesBar } from "@/components/StoriesBar";
 
@@ -510,6 +511,11 @@ export function LandingPage() {
             })}
           </div>
         </section>
+
+        <LandingDivider />
+        <div className="lp-reveal">
+          <LivePhoneShowcase />
+        </div>
 
         {hasPricing && (
           <>

@@ -71,7 +71,10 @@
 .kx-dots i[data-current="true"] { background: #165acd; box-shadow: 0 0 0 3px #e2edff; }
 .kx-status button { width: 44px; height: 44px; background: transparent; color: #43618a; font: bold 1.1rem system-ui; cursor: pointer; }
 .kx-stage :focus-visible { outline: 2px solid #2464ce; outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) { .kx-scene { cursor: pointer; } }
 @media (max-width: 700px) {
+  .kx-object { width: min(50%, 315px, 38svh); }
+  .kx-stage h2 { padding-inline: 1rem; text-wrap: balance; }
   .kx-object[data-slot="1"] { transform: translate(-122%, -17%) scale(.54); }
   .kx-object[data-slot="3"] { transform: translate(22%, -17%) scale(.54); }
 }

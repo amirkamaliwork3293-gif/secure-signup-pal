@@ -73,6 +73,10 @@
 .kx-status button { width: 44px; height: 44px; background: transparent; color: #43618a; font: bold 1.1rem system-ui; cursor: pointer; }
 .kx-stage :focus-visible { outline: 2px solid #2464ce; outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) { .kx-scene { cursor: pointer; } }
+@media (max-width: 899px), (pointer: coarse) and (max-height: 600px) {
+  .kx-counter { min-height: 0; }
+  .kx-stage { position: static; }
+}
 @media (max-width: 700px) {
   .kx-object { width: min(50%, 315px, 38svh); }
   .kx-stage h2 { padding-inline: 1rem; text-wrap: balance; }

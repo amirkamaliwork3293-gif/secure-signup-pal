@@ -41,7 +41,11 @@ export function LiveFeatureShowcase() {
     let previousStep: number | undefined;
     function scroll() {
       const travel = outer.offsetHeight - sticky.offsetHeight;
-      const progress = (parseFloat(getComputedStyle(sticky).top) - outer.getBoundingClientRect().top) / Math.max(1, travel);
+      const top = outer.getBoundingClientRect().top;
+      // On compact screens the stage scrolls with the page. Advance while it crosses the viewport.
+      const progress = travel > 0
+        ? (parseFloat(getComputedStyle(sticky).top) - top) / travel
+        : (window.innerHeight / 2 - top) / Math.max(1, sticky.offsetHeight);
       const step = Math.round(Math.max(0, Math.min(1, progress)) * (count - 1));
       if (previousStep !== undefined && step !== previousStep) {
         const delta = step - previousStep;

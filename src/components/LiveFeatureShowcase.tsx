@@ -6,6 +6,7 @@ const features = [
   ["assistant", "دستیار هوشمند", "سؤالت را از دستیار کامیکس بپرس."],
   ["customers", "پنل مشتریان", "اطلاعات هر مشتری را یک‌جا ببین."],
   ["voice", "ثبت صوتی فاکتور", "اقلام فاکتور را با صدایت وارد کن."],
+  ["profit", "گزارش سوددهی", "سود فروش را به تفکیک کالا ببین."],
 ] as const;
 const count = features.length;
 const wrap = (index: number) => (index % count + count) % count;
@@ -14,7 +15,6 @@ export function LiveFeatureShowcase() {
   const section = useRef<HTMLElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
-  const [imagesReady, setImagesReady] = useState(false);
   const [visible, setVisible] = useState(false);
   const [paused, setPaused] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -28,13 +28,6 @@ export function LiveFeatureShowcase() {
     const syncMotion = () => setReduced(motion.matches);
     syncMotion();
     motion.addEventListener("change", syncMotion);
-    const preload = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) {
-        setImagesReady(true);
-        preload.disconnect();
-      }
-    }, { rootMargin: "240px" });
-    preload.observe(outer);
     let inView = false;
     const syncVisibility = () => setVisible(inView && !document.hidden);
     const visibility = new IntersectionObserver(([entry]) => {
@@ -60,7 +53,6 @@ export function LiveFeatureShowcase() {
     window.addEventListener("scroll", scroll, { passive: true });
     return () => {
       visibility.disconnect();
-      preload.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       motion.removeEventListener("change", syncMotion);
       window.removeEventListener("scroll", scroll);
@@ -102,9 +94,9 @@ export function LiveFeatureShowcase() {
           <div className="kx-disc" aria-hidden="true" />
           {features.map(([id], index) => (
             <div className="kx-object" key={id} data-slot={wrap(index - active)}>
-              <img alt="" width="720" height="720" decoding="async" fetchPriority="low"
-                src={imagesReady ? `/counter/${id}-420.webp` : undefined}
-                srcSet={imagesReady ? `/counter/${id}-420.webp 420w, /counter/${id}-720.webp 720w` : undefined}
+              <img alt="" width="720" height="720" loading="lazy" decoding="async"
+                src={`/counter/${id}-420.webp`}
+                srcSet={`/counter/${id}-420.webp 420w, /counter/${id}-720.webp 720w`}
                 sizes="(max-width: 700px) 50vw, 350px" />
             </div>
           ))}
@@ -114,7 +106,7 @@ export function LiveFeatureShowcase() {
           <p className="lp-body">{features[active][2]}</p>
         </div>
         <div className="kx-status">
-          <span className="kx-dots" aria-label={`قابلیت ${(active + 1).toLocaleString("fa-IR")} از ۴`}>
+          <span className="kx-dots" aria-label={`قابلیت ${(active + 1).toLocaleString("fa-IR")} از ${count.toLocaleString("fa-IR")}`}>
             {features.map(([id], i) => <i key={id} data-current={i === active} />)}
           </span>
           {!reduced && <button type="button" aria-label={paused ? "ادامهٔ گردش خودکار" : "توقف گردش خودکار"}

@@ -607,6 +607,21 @@ export function LandingPage() {
         </section>
 
         <footer className="border-t border-border py-6 text-center text-xs text-muted-foreground">
+          <a
+            href="https://trustseal.enamad.ir/?id=7409040&Code=lt9SEfk8RBWOlGEWyiKhzqxqybWx90Cw"
+            target="_blank"
+            rel="noopener"
+            referrerPolicy="origin"
+            className="mx-auto mb-3 block w-fit"
+          >
+            <img
+              src="https://trustseal.enamad.ir/logo.aspx?id=7409040&Code=lt9SEfk8RBWOlGEWyiKhzqxqybWx90Cw"
+              referrerPolicy="origin"
+              alt="استعلام نماد اعتماد الکترونیکی کامیکس"
+              style={{ cursor: "pointer" }}
+              {...{ code: "lt9SEfk8RBWOlGEWyiKhzqxqybWx90Cw" }}
+            />
+          </a>
           © {new Date().getFullYear()} KAMIX — همه‌ی حقوق محفوظ است.
         </footer>
       </div>

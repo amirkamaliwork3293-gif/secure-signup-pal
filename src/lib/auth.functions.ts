@@ -1075,6 +1075,19 @@ export const approveSignupRequest = createServerFn({ method: "POST" })
       .maybeSingle();
     if (reqErr || !req) throw new Error(reqErr?.message || "درخواست یافت نشد.");
 
+    if (req.request_type === "renewal") {
+      const linked = await (supabaseAdmin as any).from("subscription_orders").select("id").eq("receipt_id", req.id).maybeSingle();
+      if (linked.error && !["42P01","PGRST205"].includes(linked.error.code)) throw new Error("بررسی سفارش ممکن نشد.");
+      if (linked.data) {
+        const applied = await (supabaseAdmin as any).rpc("apply_subscription_order",{order_id:linked.data.id});
+        if (applied.error) throw new Error("فعال‌سازی اشتراک کامل نشد.");
+        const reviewed = await supabaseAdmin.from("signup_requests").update({status:"approved",reviewed_at:new Date().toISOString()}).eq("id",req.id);
+        if (reviewed.error) throw new Error("ثبت تأیید رسید کامل نشد.");
+        await purgeReceipt(supabaseAdmin, req.id);
+        return {success:true};
+      }
+    }
+
     // تایید پرداخت = برداشتن پرچم «پرداخت تایید نشده» از حساب. قبل از تغییر
     // وضعیت درخواست انجام می‌شود تا اگر شکست خورد، مدیر بتواند دوباره بزند.
     if ((req as any).request_type !== "renewal") {
@@ -2432,3 +2445,60 @@ export const adminMergeAllUserDataBackups = createServerFn({ method: "POST" })
     };
   });
 
+
+export const openCheckoutAccount = createServerFn({ method: "POST" })
+  .inputValidator((d: { phone: string; password: string; token: string }) => {
+    if (!/^09\d{9}$/.test(d.phone)) throw new Error("شماره موبایل را بررسی کنید.");
+    return { ...d, password: validatePassword(d.password) };
+  })
+  .handler(async ({ data }) => {
+    const db = await admin();
+    await assertTurnstileToken(data.token, "checkout:"+data.phone);
+    const caps=signupRateCaps(isTurnstileConfigured());
+    await enforceRateLimit(db,"checkout-signup",clientIp(),caps.ipMax,caps.ipWindow);
+    await enforceRateLimit(db,"checkout-signup-global","all",caps.globalMax,caps.globalWindow);
+    const email = toEmail(data.phone);
+    const created = await db.auth.admin.createUser({ email, password: data.password, email_confirm: true,
+      app_metadata: { checkout_account: true }, user_metadata: { username: data.phone, phone: data.phone } });
+    if (created.error && !isAuthUserAlreadyRegistered(created.error.message)) throw new Error("ساخت حساب ممکن نشد. دوباره تلاش کنید.");
+    let session;
+    try { session = await serverSignIn(email, data.password); }
+    catch { throw new Error("اگر حساب دارید، رمز همان حساب را وارد کنید یا از بازیابی رمز کمک بگیرید."); }
+    let recovery: string | null = null;
+    if (session.user.app_metadata.checkout_account) {
+      const { error } = await db.from("profiles").upsert({ id: session.user.id, username: data.phone, status: "pending" },
+        { onConflict: "id", ignoreDuplicates: true });
+      if (error) throw new Error("تکمیل حساب ممکن نشد. دوباره تلاش کنید.");
+      const code = crypto.randomUUID();
+      const { createHash } = await import("node:crypto");
+      const saved = await (db as any).from("checkout_recovery").insert({user_id: session.user.id,
+        digest: createHash("sha256").update(code).digest("hex")});
+      if (saved.error && saved.error.code !== "23505") throw new Error("ذخیره کد بازیابی ممکن نشد.");
+      if (!saved.error) recovery = code;
+    }
+    return { access_token: session.access_token, refresh_token: session.refresh_token, recovery };
+  });
+
+export const recoverCheckoutAccount = createServerFn({ method: "POST" })
+  .inputValidator((d: { code: string; password: string }) => {
+    if (!/^[0-9a-f-]{36}$/i.test(d.code)) throw new Error("کد بازیابی معتبر نیست.");
+    return { code: d.code.toLowerCase(), password: validatePassword(d.password) };
+  })
+  .handler(async ({data}) => {
+    const db = await admin();
+    await enforceRateLimit(db,"checkout-recovery",clientIp(),10,3600);
+    const {createHash} = await import("node:crypto");
+    const {data: row,error} = await (db as any).from("checkout_recovery").delete()
+      .eq("digest",createHash("sha256").update(data.code).digest("hex")).select("user_id").maybeSingle();
+    if (error || !row) throw new Error("کد بازیابی معتبر نیست یا قبلاً استفاده شده است.");
+    const result = await db.auth.admin.updateUserById(row.user_id,{password:data.password});
+    if (result.error) {
+      // Restore only the consumed credential; never overwrite a newly issued recovery code.
+      const restored = await (db as any).from("checkout_recovery").upsert({
+        user_id:row.user_id, digest:createHash("sha256").update(data.code).digest("hex")
+      }, {onConflict:"user_id", ignoreDuplicates:true});
+      if(restored.error) throw new Error("تغییر رمز کامل نشد. با پشتیبانی تماس بگیرید.");
+      throw new Error("تغییر رمز کامل نشد. دوباره تلاش کنید.");
+    }
+    return { ok: true };
+  });

@@ -6,6 +6,8 @@ import { verifyAdminLogin } from "@/lib/auth.functions";
 import { LoginHelpDialog } from "@/components/LoginHelpDialog";
 import { Receipt, Eye, EyeOff, Loader2, ShieldCheck } from "lucide-react";
 
+import { checkoutPhone } from "@/lib/checkout-phone";
+
 const LOGIN_URL = "https://kamixapp.ir/login";
 
 export const Route = createFileRoute("/login")({
@@ -70,10 +72,13 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
 
     const connectionError = "ارتباط با سرویس ورود کامل نشد. چند لحظه بعد دوباره تلاش کنید.";
     try {
-      const { error: err } = await supabase.auth.signInWithPassword({
-        email: toEmail(u),
-        password,
-      });
+      const phone = checkoutPhone(u);
+      const identifier = /^09\d{9}$/.test(phone) ? phone : u;
+      let { error: err } = await supabase.auth.signInWithPassword({ email: toEmail(identifier), password });
+      if (err?.message.includes("Invalid login") && identifier !== u) {
+        // Older accounts may have a literal username that resembles a formatted phone number.
+        ({ error: err } = await supabase.auth.signInWithPassword({ email: toEmail(u), password }));
+      }
       if (err) {
         if (err.message.includes("Invalid login")) {
           setError("یوزرنیم یا رمز عبور اشتباه است.");
@@ -115,12 +120,12 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
 
         <div className="space-y-3">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">یوزرنیم</label>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">{adminMode ? "نام کاربری" : "شماره موبایل یا نام کاربری قبلی"}</label>
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-              placeholder={adminMode ? "یوزرنیم مدیر" : "مثال: ali123"}
+              placeholder={adminMode ? "یوزرنیم مدیر" : "شماره موبایل یا نام کاربری"}
               dir="ltr"
               autoComplete="username"
               className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"

@@ -836,6 +836,7 @@ function PlanCard({
   return (
     <Link
       to="/register"
+      search={{plan}}
       preload={false}
       className={`lp-plan lp-card group relative flex flex-col rounded-3xl border p-6 pt-9 text-center shadow-card transition-all duration-300 ${
         recommended

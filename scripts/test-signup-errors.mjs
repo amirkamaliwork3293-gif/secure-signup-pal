@@ -84,8 +84,8 @@ assert.match(signupHandler, /findAuthUserByUsername/);
 const pwUpdates = [...authSrc.matchAll(/updateUserById/g)];
 assert.equal(
   pwUpdates.length,
-  3,
-  `فقط ورود ادمین (رمز تصادفی نشست)، ریست دستی ادمین و helper تک‌منظوره‌ی app_metadata مجازند، got ${pwUpdates.length}`,
+  4,
+  `فقط ورود ادمین (رمز تصادفی نشست)، ریست دستی ادمین ، بازیابی با کد یک‌بارمصرف و helper تک‌منظوره‌ی app_metadata مجازند، got ${pwUpdates.length}`,
 );
 // helper app_metadata هرگز نباید رمز یا فیلد دیگری را بنویسد
 const metaHelper = authSrc.slice(
@@ -99,3 +99,9 @@ assert.match(authSrc, /adminResetUserPassword/);
 assert.match(authSrc, /sessionPass/);
 
 console.log("signup-errors + password mutation audit ok");
+
+const checkoutSignup = authSrc.split("export const openCheckoutAccount")[1].split("export const recoverCheckoutAccount")[0];
+assert.doesNotMatch(checkoutSignup, /updateUserById|deleteUser/);
+const recovery = authSrc.split("export const recoverCheckoutAccount")[1];
+assert.ok(recovery.indexOf('.delete()') < recovery.indexOf('updateUserById'));
+assert.match(recovery, /updateUserById\(row.user_id/);

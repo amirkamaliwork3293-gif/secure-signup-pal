@@ -97,7 +97,7 @@ function toAuthState(session: Session, profile: UserProfile, isAdmin: boolean): 
     }
     try {
       if (!isCapacitorOfflineReadOnly()) {
-        void supabase.from("profiles").update({ status: "expired" }).eq("id", session.user.id);
+        void supabase.from("profiles").update({ status: "expired" }).eq("id", session.user.id).lte("end_date", new Date().toISOString());
       }
     } catch {}
     return { status: "expired", username: profile.username, profile, session };
@@ -467,7 +467,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const prev = stateRef.current;
     const prevId = scopedUserId(prev);
     stopCloudSync();
-    await supabase.auth.signOut();
+    await supabase.auth.signOut({ scope: "local" });
     // تغییرات ذخیره‌نشده روی همین دستگاه می‌مانند تا ورود بعدی همین حساب آن‌ها را بفرستد.
     if (isCapacitor() && prevId && synced) clearUserOfflineCache(prevId);
     setStorageScope(null);

@@ -111,6 +111,12 @@ function withSecurityHeaders(response: Response): Response {
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/payment/zibal/return" && request.method === "GET") {
+        const {verifyTrack} = await import("./lib/zibal.server");
+        const verified = await verifyTrack(url.searchParams.get("trackId") || "").catch(() => false);
+        return new Response(null, {status:303,headers:{Location:verified ? "/?checkout=success" : "/renew?payment=check","Cache-Control":"no-store"}});
+      }
       if (isSupabaseProxyPath(new URL(request.url).pathname)) {
         return withSecurityHeaders(await proxySupabaseRequest(request, SUPABASE_ORIGIN));
       }

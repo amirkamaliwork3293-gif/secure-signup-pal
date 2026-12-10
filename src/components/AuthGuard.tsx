@@ -77,12 +77,12 @@ export function AuthGuard({ children, adminOnly = false }: Props) {
       <CenterMessage
         icon={<Clock className="h-8 w-8 text-amber-500" />}
         iconBg="bg-amber-500/10"
-        title="حساب شما در انتظار تایید مدیر است"
+        title="اشتراک شما هنوز فعال نشده است"
         desc={
           <>
             کاربر <strong>{state.username}</strong> ثبت شده است.
             <br />
-            به‌محض تایید مدیر، با زدن «بررسی مجدد» وارد می‌شوید.
+            اگر پرداخت کرده‌اید، وضعیت سفارش را بررسی کنید. رسیدهای کارت‌به‌کارت پس از تأیید مدیر فعال می‌شوند.
           </>
         }
         action={
@@ -93,6 +93,7 @@ export function AuthGuard({ children, adminOnly = false }: Props) {
             >
               بررسی مجدد
             </button>
+            <a className="rounded-xl border px-3 py-2 text-sm" href="/renew">خرید یا پیگیری پرداخت</a>
             <SignOutBtn onClick={signOut} />
           </div>
         }

@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { getPublicSettings, submitPasswordResetRequest } from "@/lib/auth.functions";
+import { getPublicSettings, submitPasswordResetRequest, recoverCheckoutAccount } from "@/lib/auth.functions";
 import { TurnstileWidget } from "@/components/TurnstileWidget";
 import {
   clientTurnstileSiteKey,
@@ -26,6 +26,8 @@ function isValidIranPhone(p: string): boolean {
 }
 
 function ForgotPasswordPage() {
+  const [code,setCode]=useState("");
+  const [nextPassword,setNextPassword]=useState("");
   const submit = useServerFn(submitPasswordResetRequest);
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
@@ -93,6 +95,19 @@ function ForgotPasswordPage() {
         </div>
       </div>
 
+      <details className="mb-4 w-full max-w-sm rounded-xl border bg-card p-4">
+        <summary>بازیابی با کد یک‌بارمصرف ثبت‌نام</summary>
+        <form className="mt-4 grid gap-3" onSubmit={async e=>{
+          e.preventDefault();setLoading(true);setError("");
+          try {await recoverCheckoutAccount({data:{code:code.trim(),password:nextPassword}});location.assign("/login");}
+          catch(e){setError(e instanceof Error?e.message:"بازیابی انجام نشد.");}finally{setLoading(false);}
+        }}>
+          <label>کد بازیابی<input className="rg-input" dir="ltr" required value={code} onChange={e=>setCode(e.target.value)}/></label>
+          <label>رمز جدید<input className="rg-input" type="password" autoComplete="new-password" required value={nextPassword} onChange={e=>setNextPassword(e.target.value)}/></label>
+          <button disabled={loading} className="rg-cta">ذخیره رمز و ورود</button>
+          {error && <p role="alert">{error}</p>}
+        </form>
+      </details>
       <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-card">
         {done ? (
           <div className="space-y-3 text-center">

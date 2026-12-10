@@ -2,7 +2,6 @@ import { lazy, Suspense, type ReactNode } from "react";
 import { useAuth } from "@/lib/AuthContext";
 import { LandingPage } from "@/components/LandingPage";
 import { isWebView } from "@/lib/isWebView";
-import { ApkDownloadButton } from "@/components/ApkDownloadButton";
 import { SubscriptionAccessProvider } from "@/components/SubscriptionAccess";
 import { ShieldOff, Clock } from "lucide-react";
 import { shouldShowAdminLogin } from "@/lib/account-isolation";
@@ -97,7 +96,6 @@ export function AuthGuard({ children, adminOnly = false }: Props) {
             <SignOutBtn onClick={signOut} />
           </div>
         }
-        extra={!isWebView() ? <PendingApkDownload /> : null}
       />
     );
   }
@@ -123,14 +121,12 @@ function CenterMessage({
   title,
   desc,
   action,
-  extra,
 }: {
   icon: ReactNode;
   iconBg: string;
   title: string;
   desc: ReactNode;
   action: ReactNode;
-  extra?: ReactNode;
 }) {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-6 bg-background px-6 py-10 text-center">
@@ -140,20 +136,6 @@ function CenterMessage({
         <p className="mt-1 text-sm text-muted-foreground">{desc}</p>
       </div>
       {action}
-      {extra}
-    </div>
-  );
-}
-
-function PendingApkDownload() {
-  return (
-    <div className="w-full max-w-sm text-right">
-      <p className="mb-1 text-sm font-bold text-foreground">تا تایید مدیر، اپلیکیشن را نصب کنید</p>
-      <p className="mb-3 text-[11px] leading-6 text-muted-foreground">
-        خیلی از کاربران لینک دانلود را نمی‌بینند؛ از همین‌جا فایل اندروید را بگیرید و طبق تصویر
-        راهنما نصب کنید. بعد از تایید، با همان یوزرنیم وارد اپ شوید.
-      </p>
-      <ApkDownloadButton className="w-full" />
     </div>
   );
 }

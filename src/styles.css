@@ -806,15 +806,6 @@ html[data-app="1"] .landing-page {
   }
 }
 
-.lp-enter {
-  animation: lp-fade-up 0.72s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.lp-enter-1 { animation-delay: 0.04s; }
-.lp-enter-2 { animation-delay: 0.12s; }
-.lp-enter-3 { animation-delay: 0.2s; }
-.lp-enter-4 { animation-delay: 0.3s; }
-.lp-enter-demo { animation-delay: 0.18s; }
-
 .lp-reveal {
   opacity: 0;
   transform: translateY(18px);
@@ -1390,12 +1381,6 @@ html[data-app="1"] .landing-page {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lp-enter,
-  .lp-enter-1,
-  .lp-enter-2,
-  .lp-enter-3,
-  .lp-enter-4,
-  .lp-enter-demo,
   .lp-reveal,
   .lp-receipt-row,
   .lp-stamp,
@@ -2874,50 +2859,83 @@ html[data-app="1"] .landing-page {
 
 
 
-.signup-shell {
-  background: radial-gradient(ellipse at 86% 16%, #7678ff20, transparent 48%),
-    radial-gradient(ellipse at 8% 90%, #29b8ab1c, transparent 48%), var(--background);
+/* Shared visual language for account creation and subscription selection. */
+.subscription-page {
+  --primary: #174ca2;
+  --primary-foreground: #fff;
+  --background: #f7faff;
+  --card: #fff;
+  --foreground: #152e53;
+  --muted-foreground: #506781;
+  --border: #d7e2ee;
+  --input: #bdcfe1;
+  --accent: #eaf2ff;
+  color-scheme: light;
+  display: grid;
+  place-items: center;
+  min-height: 100svh;
+  padding: clamp(0.65rem, 3vw, 3rem);
+  color: var(--foreground);
+  background: radial-gradient(ellipse at 82% 18%, #d7e8ff, transparent 56%), linear-gradient(140deg, #f8fbff, #edf2f8);
 }
-.signup-intro {
+.subscription-frame {
+  display: grid;
+  width: min(100%, 59rem);
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #cbd9e8;
+  border-radius: 1.65rem;
+  background: white;
+  box-shadow: 0 24px 70px -35px #16396566;
+}
+.subscription-header {
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  padding: clamp(1.5rem, 4vw, 2.8rem);
+  padding: clamp(1.35rem, 4vw, 3rem);
   color: white;
-  background: radial-gradient(ellipse at 0% 100%, #196677, transparent 65%),
-    linear-gradient(140deg, #342f82, #171b48 78%);
+  background: radial-gradient(ellipse at 10% 110%, #3078c2, transparent 70%), linear-gradient(135deg, #153b77, #0b295b);
 }
-.signup-chart {
-  display: none;
+.subscription-header::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: repeating-radial-gradient(ellipse at -30% 120%, transparent 0 22px, #cce4ff10 23px, transparent 24px 38px);
 }
+.subscription-brand { display: flex; align-items: center; gap: .65rem; font-weight: 700; }
+.subscription-header h1 { margin: 1.35rem 0 .65rem; font-size: clamp(1.65rem, 3.5vw, 2.5rem); font-weight: 900; line-height: 1.5; }
+.subscription-access { border-inline-start: 3px solid #e6bf78; padding-inline-start: .85rem; max-width: 30ch; font-size: clamp(1.05rem, 2vw, 1.3rem); line-height: 1.85; font-weight: 650; color: #f6faff; }
+.subscription-account { color: #d9e8ff; font-size: .9rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
+.subscription-book { display: none; }
+.subscription-panel { min-width: 0; align-self: center; padding: clamp(1rem, 4vw, 3rem); }
+.subscription-title { display: flex; align-items: center; gap: .65rem; font-size: 1.5rem; font-weight: 850; }
+.subscription-title::before { content: ""; height: 1.2rem; width: .3rem; border-radius: 1rem; background: #bb8b40; }
+.signup-input { display: block; width: 100%; min-height: 3.1rem; padding-left: 1rem; border: 1px solid var(--input); border-radius: .85rem; background: var(--background); color: var(--foreground); font-size: 1rem; }
+.subscription-page :focus-visible { outline: 3px solid #4f87cd; outline-offset: 2px; }
+.subscription-action { display: flex; width: 100%; min-height: 3rem; align-items: center; justify-content: center; gap: .8rem; border-radius: .85rem; padding: .8rem; color: white; font-weight: 750; background: linear-gradient(100deg, #123878, #1e59ae); box-shadow: 0 5px 12px #16396626; }
+.subscription-action:hover:enabled { background: #153f82; }
+.subscription-action:disabled { opacity: .6; }
+.subscription-plan { display: grid; align-content: start; gap: .35rem; padding: .85rem; text-align: start; border: 1px solid var(--border); border-radius: 1rem; background: white; }
+.subscription-plan-label { display: flex; align-items: center; justify-content: space-between; gap: .35rem; font-weight: 800; }
+.subscription-choice { display: grid; place-items: center; border: 1px solid #acbfd2; border-radius: 50%; width: 1.1rem; height: 1.1rem; }
+.subscription-plan[aria-pressed="true"] { border-color: #3a65a7; background: #edf5ff; box-shadow: inset 0 -3px #c79d55; }
+.subscription-plan[aria-pressed="true"] .subscription-choice { border-color: #214f91; background: #214f91; color: white; }
 @media (min-width: 48rem) {
-  .signup-chart {
-    display: flex;
-    direction: ltr;
+  .subscription-frame { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+  .subscription-checkout { width: min(100%, 64rem); grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); }
+  .subscription-header h1 { margin-top: 2rem; }
+  .subscription-book {
+    display: grid;
+    place-items: center;
+    width: 8rem;
     height: 6rem;
-    align-items: flex-end;
-    gap: 0.6rem;
-    margin-top: 2rem;
-    border-bottom: 1px solid #ffffff44;
-    background: repeating-linear-gradient(to top, transparent 0 23px, #ffffff10 23px 24px);
+    margin: 2.5rem auto 1rem;
+    transform: rotate(-12deg) skewY(4deg);
+    border: 1px solid #bfd4ec;
+    border-radius: .35rem .8rem .8rem .35rem;
+    background: linear-gradient(90deg, #15325a 8%, #d9b677 8.5% 10%, transparent 11%), linear-gradient(135deg, #4a80bb, #163660);
+    box-shadow: 1px 3px #fff, 2px 6px #8aa7c7, 3px 8px #fff, 4px 11px #274f7e, 0 18px 26px #0b224a66;
   }
-  .signup-chart span {
-    flex: 1;
-    border-radius: 0.3rem 0.3rem 0 0;
-    background: linear-gradient(to top, #91daca15, #9de3df90);
-  }
-}
-.signup-input {
-  width: 100%;
-  min-height: 3rem;
-  padding-inline-start: 0.9rem;
-  border: 1px solid var(--input);
-  border-radius: 0.8rem;
-  background: var(--background);
-  color: var(--foreground);
-  font-size: 1rem;
-}
-.signup-input:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: 2px;
+  .subscription-monogram { font: italic 2.6rem Georgia, serif; color: #f4dbae; }
 }

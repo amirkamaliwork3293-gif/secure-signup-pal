@@ -348,32 +348,32 @@ export function LandingPage() {
           <div className="relative mx-auto max-w-6xl px-4 pb-12 pt-8 sm:pb-16 sm:pt-12">
             <div className="lp-hero-grid">
               <div className="lp-hero-titles">
-                <p className="lp-enter lp-enter-1 mb-3 inline-flex items-center gap-2 text-[13px] font-bold text-primary">
+                <p className="mb-3 inline-flex items-center gap-2 text-[13px] font-bold text-primary">
                   <span className="grid h-7 w-7 place-items-center rounded-full bg-primary/10">
                     <Mic className="h-3.5 w-3.5" />
                   </span>
                   فاکتور را بگو — نه بنویس
                 </p>
-                <h1 className="lp-enter lp-enter-2 lp-hero-title max-w-xl text-[1.7rem] font-extrabold leading-[1.35] sm:text-4xl lg:text-[2.65rem] lg:leading-[1.28]">
+                <h1 className="lp-hero-title max-w-xl text-[1.7rem] font-extrabold leading-[1.35] sm:text-4xl lg:text-[2.65rem] lg:leading-[1.28]">
                   <span className="lp-hero-title-line">راحتی کسب‌وکار</span>
                   <span className="lp-hero-title-brand">با کامیکس</span>
                 </h1>
-                <p className="lp-enter lp-enter-2 mt-2 text-sm font-bold kamali-brand">{content.headline}</p>
+                <p className="mt-2 text-sm font-bold kamali-brand">{content.headline}</p>
               </div>
 
-              <div className="lp-hero-demo lp-enter lp-enter-demo">
+              <div className="lp-hero-demo">
                 <VoiceInvoiceDemo />
               </div>
 
               <div className="lp-hero-rest">
-                <p className="lp-enter lp-enter-3 lp-body mt-1 max-w-xl text-base font-semibold text-primary sm:text-lg">
+                <p className="lp-body mt-1 max-w-xl text-base font-semibold text-primary sm:text-lg">
                   {content.subheadline}
                 </p>
-                <p className="lp-enter lp-enter-3 lp-body mt-3 max-w-xl text-sm leading-8 text-muted-foreground sm:text-[15px]">
+                <p className="lp-body mt-3 max-w-xl text-sm leading-8 text-muted-foreground sm:text-[15px]">
                   {content.description}
                 </p>
 
-                <div className="lp-enter lp-enter-4 mt-7 flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
+                <div className="mt-7 flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
                   <Link
                     to="/register"
                     preload={false}
@@ -391,7 +391,7 @@ export function LandingPage() {
                   </Link>
                 </div>
 
-                <ul className="lp-enter lp-enter-4 lp-body mt-5 flex flex-wrap gap-x-5 gap-y-2 text-xs text-muted-foreground">
+                <ul className="lp-body mt-5 flex flex-wrap gap-x-5 gap-y-2 text-xs text-muted-foreground">
                   <li className="inline-flex items-center gap-1.5">
                     <CheckCircle2 className="h-4 w-4 text-primary" /> همون گوشی مغازه‌ت کافیه
                   </li>
@@ -403,10 +403,10 @@ export function LandingPage() {
                   </li>
                 </ul>
 
-                <div className="lp-enter lp-enter-4 mx-auto mt-6 flex max-w-xl items-start gap-3 rounded-2xl border border-dashed border-primary/35 bg-primary/5 px-4 py-3 text-sm font-semibold text-primary sm:mx-0">
+                <div className="mx-auto mt-6 flex max-w-xl items-start gap-3 rounded-2xl border border-dashed border-primary/35 bg-primary/5 px-4 py-3 text-sm font-semibold text-primary sm:mx-0">
                   <Smartphone className="mt-0.5 h-5 w-5 shrink-0" />
                   <span className="lp-body leading-7">
-                    بعد از ثبت‌نام، لینک دانلود <strong>اپ اندروید KAMIX</strong> روی همین صفحه برات می‌آید — لازم نیست از قبل چیزی نصب کرده باشی.
+                    پس از تأیید پرداخت، وارد نسخهٔ وب شوید یا <strong>اپ اندروید کامیکس</strong> را مستقیم دانلود کنید.
                   </span>
                 </div>
               </div>
@@ -456,7 +456,7 @@ export function LandingPage() {
                         loop
                         playsInline
                         controls
-                        preload="metadata"
+                        preload="none"
                         className="aspect-video w-full bg-black object-cover"
                       />
                     )}
@@ -546,7 +546,7 @@ export function LandingPage() {
               دفتر را ببند — از فردا با گوشی بفروش
             </h3>
             <p className="lp-body relative mx-auto mt-3 max-w-lg text-sm leading-7 opacity-90">
-              ساخت حساب کمتر از دو دقیقه طول می‌کشد. بعد از ثبت‌نام، لینک دانلود اپ اندروید هم همان‌جا نشان داده می‌شود.
+              پس از تأیید پرداخت، نسخهٔ وب و لینک دانلود مستقیم اپ اندروید در دسترس شماست.
             </p>
             <div className="relative mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <Link
@@ -617,6 +617,8 @@ export function LandingPage() {
             <img
               src="https://trustseal.enamad.ir/logo.aspx?id=7409040&Code=lt9SEfk8RBWOlGEWyiKhzqxqybWx90Cw"
               referrerPolicy="origin"
+              loading="lazy"
+              decoding="async"
               alt="استعلام نماد اعتماد الکترونیکی کامیکس"
               style={{ cursor: "pointer" }}
               {...{ code: "lt9SEfk8RBWOlGEWyiKhzqxqybWx90Cw" }}

@@ -15,7 +15,8 @@ import {
 import { effectivePrice, isDiscountActive, DEFAULT_PLANS, type PlansConfig } from "@/lib/plans";
 import { JalaliDateSelect, TimeSelect } from "@/components/JalaliPickers";
 import { toJalaliInputDate } from "@/lib/store";
-import { Download, Receipt, Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
+import { SubscriptionHeader } from "@/components/SubscriptionHeader";
+import { Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
 
 export const Route = createFileRoute("/renew")({
   head: () => ({ meta: [{ title: "تمدید اشتراک | KAMIX" }] }),
@@ -251,24 +252,10 @@ function RenewPage() {
   }
 
   return (
-    <div dir="rtl" className="signup-shell flex min-h-screen flex-col items-center justify-center bg-background px-4 py-8">
-      <div className="mb-5 flex flex-col items-center gap-2">
-        <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-primary shadow-elegant">
-          <Receipt className="h-6 w-6 text-primary-foreground" />
-        </div>
-        <div className="text-center">
-          <h1 className="text-2xl font-extrabold">{state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"}</h1>
-          <div className="text-xs text-muted-foreground">حساب فعلی شما — <span dir="ltr">{username}</span></div>
-        </div>
-      </div>
-
-      <div className="w-full max-w-xl space-y-5 rounded-3xl border border-border bg-card p-4 shadow-xl shadow-indigo-950/10 sm:p-7">
-        <div className="rounded-2xl bg-indigo-950 p-4 text-white">
-          <p className="font-bold leading-7">با تأیید پرداخت، در وب یا اپ وارد حساب خود شوید.</p>
-          <a href="/kamali-accounting.apk" download className="mt-2 inline-flex items-center gap-2 rounded-md py-1 font-semibold text-cyan-200 underline underline-offset-4">
-            <Download size={18} /> دانلود مستقیم اپ اندروید
-          </a>
-        </div>
+    <main dir="rtl" className="subscription-page">
+      <div className="subscription-frame subscription-checkout">
+        <SubscriptionHeader title={state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"} account={username} />
+        <div className="subscription-panel space-y-5">
         {isActive && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-6 text-emerald-700 dark:text-emerald-400">
             {daysLeft > 0 ? (
@@ -283,8 +270,8 @@ function RenewPage() {
         )}
 
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-muted-foreground">انتخاب پلن جدید</label>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <h2 className="subscription-title mb-4">انتخاب اشتراک</h2>
+          <div className="grid grid-cols-2 gap-3">
             {visiblePlans.map((p) => {
               const cfg = plansCfg[p];
               const orig = cfg.price;
@@ -295,19 +282,20 @@ function RenewPage() {
                   key={p}
                   type="button"
                   onClick={() => setPlan(p)}
-                  className={`relative flex flex-col items-center gap-1 rounded-xl border p-2.5 text-xs ${
-                    plan === p ? "border-primary bg-primary/5" : "border-border bg-background hover:bg-accent"
-                  }`}
+                  aria-pressed={plan === p}
+                  className="subscription-plan"
                 >
-                  <span className="font-semibold">{PLAN_LABEL[p]}</span>
-                  <span className="text-[10px] opacity-80">{PLAN_DURATION_LABEL[p]}</span>
+                  <span className="subscription-plan-label">{PLAN_LABEL[p]}
+                    <span className="subscription-choice" aria-hidden="true">{plan === p && <Check size={12} />}</span>
+                  </span>
+                  <span className="text-xs text-muted-foreground">{PLAN_DURATION_LABEL[p]}</span>
                   {off ? (
                     <span className="flex flex-col items-center leading-tight">
                       <span className="text-[10px] text-muted-foreground line-through">{formatToman(orig)}</span>
-                      <span className="text-[10px] font-bold text-rose-600">{formatToman(final)}</span>
+                      <span className="text-sm font-bold text-primary">{formatToman(final)}</span>
                     </span>
                   ) : (
-                    <span className="text-[10px] font-medium text-primary">{formatToman(orig)}</span>
+                    <span className="text-sm font-bold text-primary">{formatToman(orig)}</span>
                   )}
                 </button>
               );
@@ -439,7 +427,7 @@ function RenewPage() {
         {error && <div className="rounded-xl bg-destructive/10 px-3 py-2.5 text-xs text-destructive">{error}</div>}
 
         <button type="button" onClick={handleSubmit} disabled={loading || !ready || !visiblePlans.includes(plan)}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60">
+          className="subscription-action">
           {loading && <Loader2 className="h-4 w-4 animate-spin" />}
           {method === "online" ? "پرداخت آنلاین " + formatToman(displayedPrice) : "ثبت رسید برای بررسی"}
           <ArrowRight className="h-4 w-4 rotate-180" />
@@ -448,7 +436,8 @@ function RenewPage() {
         <button type="button" onClick={signOut} className="w-full text-center text-xs text-muted-foreground hover:underline">
           خروج از حساب
         </button>
+        </div>
       </div>
-    </div>
+    </main>
   );
 }

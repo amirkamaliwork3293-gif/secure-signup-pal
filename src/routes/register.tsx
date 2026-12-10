@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { openCheckoutAccount, getPublicSettings } from "@/lib/auth.functions";
 import { checkoutPhone } from "@/lib/checkout-phone";
+import { SubscriptionHeader } from "@/components/SubscriptionHeader";
 import { TurnstileWidget } from "@/components/TurnstileWidget";
 import { clientTurnstileSiteKey } from "@/lib/turnstile";
 
@@ -18,7 +19,7 @@ export const Route = createFileRoute("/register")({
       {
         name: "description",
         content:
-          "در KAMIX (کامیکس) ثبت‌نام کنید: حسابداری فروشگاهی، صدور فاکتور، انبار و اسکن بارکد روی موبایل. پس از ثبت‌نام، APK اندروید را دریافت کنید.",
+          "در KAMIX (کامیکس) ثبت‌نام کنید: حسابداری فروشگاهی، صدور فاکتور، انبار و اسکن بارکد روی موبایل. پس از تأیید پرداخت، اپ اندروید را دریافت کنید.",
       },
       {
         name: "keywords",
@@ -87,27 +88,11 @@ function RegisterPage() {
     }
   }
   return (
-    <main dir="rtl" className="signup-shell grid min-h-svh place-items-center px-3 py-5 sm:px-6 sm:py-12">
-      <div className="grid w-full max-w-4xl overflow-hidden rounded-[2rem] border border-border bg-card shadow-2xl shadow-indigo-950/10 md:grid-cols-2">
-        <header className="signup-intro">
-          <div className="relative z-10 flex items-center gap-3 font-bold">
-            <img src="/favicon.png" width="40" height="40" alt="" className="rounded-xl" />
-            حسابداری کامیکس
-          </div>
-          <h1 className="relative z-10 mt-6 text-2xl font-black leading-relaxed sm:text-3xl md:mt-12">
-            بعد از ثبت‌نام، لینک دانلود مستقیم اپ اندروید را دریافت می‌کنید.
-          </h1>
-          <p className="relative z-10 mt-2 text-lg font-bold leading-relaxed text-cyan-100">
-            با فعال‌سازی اشتراک، روی وب یا در اپ شروع کنید.
-          </p>
-          <div aria-hidden="true" className="signup-chart">
-            {[28, 46, 37, 61, 54, 80, 71, 96].map(height => (
-              <span key={height} style={{ height: height + "%" }} />
-            ))}
-          </div>
-        </header>
-        <form onSubmit={submit} className="min-w-0 space-y-5 px-4 py-6 sm:p-9 md:self-center">
-          <h2 className="text-2xl font-extrabold">ساخت حساب کاربری</h2>
+    <main dir="rtl" className="subscription-page">
+      <div className="subscription-frame">
+        <SubscriptionHeader title="شروع کار با کامیکس" />
+        <form onSubmit={submit} className="subscription-panel space-y-5">
+          <h2 className="subscription-title">ساخت حساب کاربری</h2>
           <div>
             <label htmlFor="signup-phone" className="mb-2 block font-semibold">شماره موبایل</label>
             <input id="signup-phone" type="tel" dir="ltr" autoComplete="username" required
@@ -130,7 +115,7 @@ function RegisterPage() {
           {siteKey && <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />}
           {error && <p role="alert" className="text-destructive">{error}</p>}
           <button disabled={busy || Boolean(siteKey && !token)}
-            className="flex min-h-12 w-full items-center justify-center gap-3 rounded-xl bg-indigo-700 px-3 py-3 font-bold text-white hover:bg-indigo-800 disabled:opacity-60">
+            className="subscription-action">
             {busy ? "در حال بررسی…" : "ادامه و انتخاب اشتراک"}
             <ArrowLeft size={18} />
           </button>

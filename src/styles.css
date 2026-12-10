@@ -2873,3 +2873,51 @@ html[data-app="1"] .landing-page {
 }
 
 
+
+.signup-shell {
+  background: radial-gradient(ellipse at 86% 16%, #7678ff20, transparent 48%),
+    radial-gradient(ellipse at 8% 90%, #29b8ab1c, transparent 48%), var(--background);
+}
+.signup-intro {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: clamp(1.5rem, 4vw, 2.8rem);
+  color: white;
+  background: radial-gradient(ellipse at 0% 100%, #196677, transparent 65%),
+    linear-gradient(140deg, #342f82, #171b48 78%);
+}
+.signup-chart {
+  display: none;
+}
+@media (min-width: 48rem) {
+  .signup-chart {
+    display: flex;
+    direction: ltr;
+    height: 6rem;
+    align-items: flex-end;
+    gap: 0.6rem;
+    margin-top: 2rem;
+    border-bottom: 1px solid #ffffff44;
+    background: repeating-linear-gradient(to top, transparent 0 23px, #ffffff10 23px 24px);
+  }
+  .signup-chart span {
+    flex: 1;
+    border-radius: 0.3rem 0.3rem 0 0;
+    background: linear-gradient(to top, #91daca15, #9de3df90);
+  }
+}
+.signup-input {
+  width: 100%;
+  min-height: 3rem;
+  padding-inline-start: 0.9rem;
+  border: 1px solid var(--input);
+  border-radius: 0.8rem;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 1rem;
+}
+.signup-input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}

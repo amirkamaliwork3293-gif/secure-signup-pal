@@ -1,4 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { useState, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { openCheckoutAccount, getPublicSettings } from "@/lib/auth.functions";
@@ -86,58 +87,58 @@ function RegisterPage() {
     }
   }
   return (
-    <main dir="rtl" className="min-h-screen bg-background px-4 py-12">
-      <form
-        onSubmit={submit}
-        className="mx-auto max-w-md space-y-5 rounded-3xl border bg-card p-6 shadow-card"
-      >
-        <h1 className="text-xl font-bold">شروع کار با کامیکس</h1>
-        <p className="text-sm leading-7">
-          با خرید اشتراک به حسابداری کامیکس در وب و اندروید دسترسی دارید. پس از تأیید پرداخت آنلاین
-          وارد برنامه می‌شوید و می‌توانید اپ را هم دانلود کنید.
-        </p>
-        <label className="block">
-          شماره موبایل
-          <input
-            type="tel"
-            dir="ltr"
-            autoComplete="username"
-            required
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            className="rg-input"
-          />
-        </label>
-        <label className="block">
-          رمز عبور
-          <input
-            type={show ? "text" : "password"}
-            autoComplete="new-password"
-            dir="ltr"
-            required
-            minLength={8}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="rg-input"
-          />
-          <small>حداقل ۸ کاراکتر شامل حرف و عدد</small>
-        </label>
-        <button type="button" className="text-sm text-primary" onClick={() => setShow(!show)}>
-          {show ? "پنهان کردن رمز" : "نمایش رمز"}
-        </button>
-        {siteKey && <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />}
-        {error && (
-          <p role="alert" className="text-destructive">
-            {error}
+    <main dir="rtl" className="signup-shell grid min-h-svh place-items-center px-3 py-5 sm:px-6 sm:py-12">
+      <div className="grid w-full max-w-4xl overflow-hidden rounded-[2rem] border border-border bg-card shadow-2xl shadow-indigo-950/10 md:grid-cols-2">
+        <header className="signup-intro">
+          <div className="relative z-10 flex items-center gap-3 font-bold">
+            <img src="/favicon.png" width="40" height="40" alt="" className="rounded-xl" />
+            حسابداری کامیکس
+          </div>
+          <h1 className="relative z-10 mt-6 text-2xl font-black leading-relaxed sm:text-3xl md:mt-12">
+            بعد از ثبت‌نام، لینک دانلود مستقیم اپ اندروید را دریافت می‌کنید.
+          </h1>
+          <p className="relative z-10 mt-2 text-lg font-bold leading-relaxed text-cyan-100">
+            با فعال‌سازی اشتراک، روی وب یا در اپ شروع کنید.
           </p>
-        )}
-        <button disabled={busy || Boolean(siteKey && !token)} className="rg-cta">
-          {busy ? "در حال بررسی…" : "ادامه و انتخاب روش پرداخت"}
-        </button>
-        <Link to="/login" className="block text-center text-primary">
-          قبلاً حساب ساخته‌ام؛ ورود
-        </Link>
-      </form>
+          <div aria-hidden="true" className="signup-chart">
+            {[28, 46, 37, 61, 54, 80, 71, 96].map(height => (
+              <span key={height} style={{ height: height + "%" }} />
+            ))}
+          </div>
+        </header>
+        <form onSubmit={submit} className="min-w-0 space-y-5 px-4 py-6 sm:p-9 md:self-center">
+          <h2 className="text-2xl font-extrabold">ساخت حساب کاربری</h2>
+          <div>
+            <label htmlFor="signup-phone" className="mb-2 block font-semibold">شماره موبایل</label>
+            <input id="signup-phone" type="tel" dir="ltr" autoComplete="username" required
+              placeholder="0912 345 6789" value={phone} onChange={(e) => setPhone(e.target.value)}
+              className="signup-input" />
+          </div>
+          <div>
+            <label htmlFor="signup-password" className="mb-2 block font-semibold">رمز عبور</label>
+            <div className="relative">
+              <input id="signup-password" type={show ? "text" : "password"} autoComplete="new-password"
+                dir="ltr" required minLength={8} value={password} aria-describedby="signup-password-hint"
+                onChange={(e) => setPassword(e.target.value)} className="signup-input pr-12" />
+              <button type="button" aria-label={show ? "پنهان کردن رمز" : "نمایش رمز"}
+                onClick={() => setShow(!show)} className="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-xl text-muted-foreground">
+                {show ? <EyeOff size={19} /> : <Eye size={19} />}
+              </button>
+            </div>
+            <small id="signup-password-hint" className="mt-2 block text-muted-foreground">حداقل ۸ کاراکتر شامل حرف و عدد</small>
+          </div>
+          {siteKey && <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />}
+          {error && <p role="alert" className="text-destructive">{error}</p>}
+          <button disabled={busy || Boolean(siteKey && !token)}
+            className="flex min-h-12 w-full items-center justify-center gap-3 rounded-xl bg-indigo-700 px-3 py-3 font-bold text-white hover:bg-indigo-800 disabled:opacity-60">
+            {busy ? "در حال بررسی…" : "ادامه و انتخاب اشتراک"}
+            <ArrowLeft size={18} />
+          </button>
+          <p className="text-center text-sm text-muted-foreground">حساب دارید؟{" "}
+            <Link to="/login" className="font-bold text-primary underline-offset-4 hover:underline">وارد شوید</Link>
+          </p>
+        </form>
+      </div>
     </main>
   );
 }

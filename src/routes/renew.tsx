@@ -15,7 +15,7 @@ import {
 import { effectivePrice, isDiscountActive, DEFAULT_PLANS, type PlansConfig } from "@/lib/plans";
 import { JalaliDateSelect, TimeSelect } from "@/components/JalaliPickers";
 import { toJalaliInputDate } from "@/lib/store";
-import { Receipt, Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
+import { Download, Receipt, Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
 
 export const Route = createFileRoute("/renew")({
   head: () => ({ meta: [{ title: "تمدید اشتراک | KAMIX" }] }),
@@ -251,20 +251,23 @@ function RenewPage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-8">
+    <div dir="rtl" className="signup-shell flex min-h-screen flex-col items-center justify-center bg-background px-4 py-8">
       <div className="mb-5 flex flex-col items-center gap-2">
         <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-primary shadow-elegant">
           <Receipt className="h-6 w-6 text-primary-foreground" />
         </div>
         <div className="text-center">
-          <div className="text-lg font-bold kamali-brand">{state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"}</div>
+          <h1 className="text-2xl font-extrabold">{state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"}</h1>
           <div className="text-xs text-muted-foreground">حساب فعلی شما — <span dir="ltr">{username}</span></div>
         </div>
       </div>
 
-      <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-card">
-        <div className="rounded-xl border border-dashed border-primary/30 bg-primary/5 p-3 text-xs leading-6 text-muted-foreground">
-          با تأیید پرداخت آنلاین، اشتراک همین حساب فعال می‌شود و وارد نسخه وب خواهید شد. دانلود مستقیم اپ اندروید هم داخل برنامه در دسترس است. برای کارت‌به‌کارت، رسید را مدیر بررسی می‌کند.
+      <div className="w-full max-w-xl space-y-5 rounded-3xl border border-border bg-card p-4 shadow-xl shadow-indigo-950/10 sm:p-7">
+        <div className="rounded-2xl bg-indigo-950 p-4 text-white">
+          <p className="font-bold leading-7">با تأیید پرداخت، در وب یا اپ وارد حساب خود شوید.</p>
+          <a href="/kamali-accounting.apk" download className="mt-2 inline-flex items-center gap-2 rounded-md py-1 font-semibold text-cyan-200 underline underline-offset-4">
+            <Download size={18} /> دانلود مستقیم اپ اندروید
+          </a>
         </div>
         {isActive && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-6 text-emerald-700 dark:text-emerald-400">
@@ -325,9 +328,10 @@ function RenewPage() {
         </div>)}
         {ready && <p className="text-sm">پایان اشتراک پس از تأیید: {new Date(Math.max(Date.now(),endMs || 0)+plansCfg[plan].duration_minutes*60000).toLocaleDateString("fa-IR")}</p>}
         <fieldset className="grid gap-2"><legend className="mb-2 font-semibold">روش پرداخت</legend>
-          {(["online","manual"] as const).map(m=><label key={m} className="flex items-center gap-2 rounded-xl border p-3">
+          {(["online","manual"] as const).map(m=><label key={m} className="flex cursor-pointer items-center gap-3 rounded-xl border p-3 has-checked:border-primary has-checked:bg-primary/5">
             <input type="radio" name="payment" checked={method===m} onChange={()=>{setMethod(m);setError("");}}/>
-            {m==="online"?"درگاه پرداخت مستقیم":"کارت‌به‌کارت و ارسال رسید"}</label>)}
+            <span>{m==="online"?"درگاه پرداخت مستقیم":"کارت‌به‌کارت و ارسال رسید"}
+              <small className="mt-1 block text-muted-foreground">{m==="online"?"فعال‌سازی خودکار پس از پرداخت":"فعال‌سازی پس از بررسی رسید توسط مدیر"}</small></span></label>)}
         </fieldset>
         {method === "manual" && <>
         <div className="rounded-2xl border border-dashed border-primary/40 bg-primary/5 p-4">

@@ -327,7 +327,7 @@ function RenewPage() {
         <fieldset className="grid gap-2"><legend className="mb-2 font-semibold">روش پرداخت</legend>
           {(["online","manual"] as const).map(m=><label key={m} className="flex items-center gap-2 rounded-xl border p-3">
             <input type="radio" name="payment" checked={method===m} onChange={()=>{setMethod(m);setError("");}}/>
-            {m==="online"?"پرداخت آنلاین با زیبال":"کارت‌به‌کارت و ارسال رسید"}</label>)}
+            {m==="online"?"درگاه پرداخت مستقیم":"کارت‌به‌کارت و ارسال رسید"}</label>)}
         </fieldset>
         {method === "manual" && <>
         <div className="rounded-2xl border border-dashed border-primary/40 bg-primary/5 p-4">

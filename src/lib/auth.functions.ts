@@ -2464,41 +2464,10 @@ export const openCheckoutAccount = createServerFn({ method: "POST" })
     let session;
     try { session = await serverSignIn(email, data.password); }
     catch { throw new Error("اگر حساب دارید، رمز همان حساب را وارد کنید یا از بازیابی رمز کمک بگیرید."); }
-    let recovery: string | null = null;
     if (session.user.app_metadata.checkout_account) {
       const { error } = await db.from("profiles").upsert({ id: session.user.id, username: data.phone, status: "pending" },
         { onConflict: "id", ignoreDuplicates: true });
       if (error) throw new Error("تکمیل حساب ممکن نشد. دوباره تلاش کنید.");
-      const code = crypto.randomUUID();
-      const { createHash } = await import("node:crypto");
-      const saved = await (db as any).from("checkout_recovery").insert({user_id: session.user.id,
-        digest: createHash("sha256").update(code).digest("hex")});
-      if (saved.error && saved.error.code !== "23505") throw new Error("ذخیره کد بازیابی ممکن نشد.");
-      if (!saved.error) recovery = code;
     }
-    return { access_token: session.access_token, refresh_token: session.refresh_token, recovery };
-  });
-
-export const recoverCheckoutAccount = createServerFn({ method: "POST" })
-  .inputValidator((d: { code: string; password: string }) => {
-    if (!/^[0-9a-f-]{36}$/i.test(d.code)) throw new Error("کد بازیابی معتبر نیست.");
-    return { code: d.code.toLowerCase(), password: validatePassword(d.password) };
-  })
-  .handler(async ({data}) => {
-    const db = await admin();
-    await enforceRateLimit(db,"checkout-recovery",clientIp(),10,3600);
-    const {createHash} = await import("node:crypto");
-    const {data: row,error} = await (db as any).from("checkout_recovery").delete()
-      .eq("digest",createHash("sha256").update(data.code).digest("hex")).select("user_id").maybeSingle();
-    if (error || !row) throw new Error("کد بازیابی معتبر نیست یا قبلاً استفاده شده است.");
-    const result = await db.auth.admin.updateUserById(row.user_id,{password:data.password});
-    if (result.error) {
-      // Restore only the consumed credential; never overwrite a newly issued recovery code.
-      const restored = await (db as any).from("checkout_recovery").upsert({
-        user_id:row.user_id, digest:createHash("sha256").update(data.code).digest("hex")
-      }, {onConflict:"user_id", ignoreDuplicates:true});
-      if(restored.error) throw new Error("تغییر رمز کامل نشد. با پشتیبانی تماس بگیرید.");
-      throw new Error("تغییر رمز کامل نشد. دوباره تلاش کنید.");
-    }
-    return { ok: true };
+    return { access_token: session.access_token, refresh_token: session.refresh_token };
   });

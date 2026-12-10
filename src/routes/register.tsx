@@ -47,7 +47,6 @@ function RegisterPage() {
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [recovery, setRecovery] = useState("");
   const [siteKey, setSiteKey] = useState(clientTurnstileSiteKey);
   const [token, setToken] = useState("");
   const [reset, setReset] = useState(0);
@@ -77,8 +76,7 @@ function RegisterPage() {
         refresh_token: result.refresh_token,
       });
       if (saved.error) throw saved.error;
-      if (result.recovery) setRecovery(result.recovery);
-      else checkout();
+      checkout();
     } catch (e) {
       setError(e instanceof Error ? e.message : "ساخت حساب ممکن نشد.");
       setToken("");
@@ -93,70 +91,52 @@ function RegisterPage() {
         onSubmit={submit}
         className="mx-auto max-w-md space-y-5 rounded-3xl border bg-card p-6 shadow-card"
       >
-        <h1 className="text-xl font-bold">
-          {recovery ? "کد بازیابی حساب شما" : "شروع کار با کامیکس"}
-        </h1>
-        {recovery ? (
-          <>
-            <p>این کد یک‌بارمصرف را برای بازیابی رمز در جای امن ذخیره کنید.</p>
-            <code dir="ltr" className="block select-all break-all rounded-xl bg-muted p-3">
-              {recovery}
-            </code>
-            <button type="button" className="rg-cta" onClick={checkout}>
-              کد را ذخیره کردم؛ انتخاب روش پرداخت
-            </button>
-          </>
-        ) : (
-          <>
-            <p className="text-sm leading-7">
-              با خرید اشتراک به حسابداری کامیکس در وب و اندروید دسترسی دارید. پس از تأیید پرداخت
-              آنلاین وارد برنامه می‌شوید و می‌توانید اپ را هم دانلود کنید.
-            </p>
-            <label className="block">
-              شماره موبایل
-              <input
-                type="tel"
-                dir="ltr"
-                autoComplete="username"
-                required
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                className="rg-input"
-              />
-            </label>
-            <label className="block">
-              رمز عبور
-              <input
-                type={show ? "text" : "password"}
-                autoComplete="new-password"
-                dir="ltr"
-                required
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="rg-input"
-              />
-              <small>حداقل ۸ کاراکتر شامل حرف و عدد</small>
-            </label>
-            <button type="button" className="text-sm text-primary" onClick={() => setShow(!show)}>
-              {show ? "پنهان کردن رمز" : "نمایش رمز"}
-            </button>
-            {siteKey && (
-              <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />
-            )}
-            {error && (
-              <p role="alert" className="text-destructive">
-                {error}
-              </p>
-            )}
-            <button disabled={busy || Boolean(siteKey && !token)} className="rg-cta">
-              {busy ? "در حال بررسی…" : "ادامه و انتخاب روش پرداخت"}
-            </button>
-            <Link to="/login" className="block text-center text-primary">
-              قبلاً حساب ساخته‌ام؛ ورود
-            </Link>
-          </>
+        <h1 className="text-xl font-bold">شروع کار با کامیکس</h1>
+        <p className="text-sm leading-7">
+          با خرید اشتراک به حسابداری کامیکس در وب و اندروید دسترسی دارید. پس از تأیید پرداخت آنلاین
+          وارد برنامه می‌شوید و می‌توانید اپ را هم دانلود کنید.
+        </p>
+        <label className="block">
+          شماره موبایل
+          <input
+            type="tel"
+            dir="ltr"
+            autoComplete="username"
+            required
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            className="rg-input"
+          />
+        </label>
+        <label className="block">
+          رمز عبور
+          <input
+            type={show ? "text" : "password"}
+            autoComplete="new-password"
+            dir="ltr"
+            required
+            minLength={8}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="rg-input"
+          />
+          <small>حداقل ۸ کاراکتر شامل حرف و عدد</small>
+        </label>
+        <button type="button" className="text-sm text-primary" onClick={() => setShow(!show)}>
+          {show ? "پنهان کردن رمز" : "نمایش رمز"}
+        </button>
+        {siteKey && <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />}
+        {error && (
+          <p role="alert" className="text-destructive">
+            {error}
+          </p>
         )}
+        <button disabled={busy || Boolean(siteKey && !token)} className="rg-cta">
+          {busy ? "در حال بررسی…" : "ادامه و انتخاب روش پرداخت"}
+        </button>
+        <Link to="/login" className="block text-center text-primary">
+          قبلاً حساب ساخته‌ام؛ ورود
+        </Link>
       </form>
     </main>
   );

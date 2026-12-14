@@ -4,6 +4,7 @@ import { ScanLine, Package, Receipt, History, Settings, LogOut, BarChart3, Users
 import type { ReactNode } from "react";
 import { settings, students as studentsStore, studentStatus, reminders as remindersStore, dueReminderCount, useSyncState, formatJalaliDateTime } from "@/lib/store";
 import { useOnlineStatus } from "@/lib/online-status";
+import { RegisterButton } from "./RegisterButton";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { UserMenu } from "@/components/UserMenu";
 import { DueAlertsDialog } from "@/components/DueAlertsDialog";
@@ -173,16 +174,19 @@ export function Layout({ children }: { children: ReactNode }) {
     >
       <header className="pt-safe sticky top-0 z-30 border-b border-border/60 bg-background/85 backdrop-blur">
         <div className="mx-auto flex max-w-3xl items-center justify-between px-4 py-3">
-          <div className="flex items-center gap-2">
-          <Link to="/" className="flex items-center gap-2">
-            <div className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-primary text-primary-foreground shadow-elegant">
-              <Receipt className="h-5 w-5" />
-            </div>
-            <div className="leading-tight">
-              <div className="text-base font-bold kamali-brand">{shopName}</div>
-              <div className="text-[11px] text-muted-foreground">KAMIX</div>
-            </div>
-          </Link>
+          <div className="flex min-w-0 items-center gap-2">
+            {pathname === "/" && loggedIn && <RegisterButton />}
+            <Link to="/" className="flex min-w-0 items-center gap-2">
+              {(pathname !== "/" || !loggedIn) && (
+                <div className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-primary text-primary-foreground shadow-elegant">
+                  <Receipt className="h-5 w-5" />
+                </div>
+              )}
+              <div className="min-w-0 leading-tight">
+                <div className="truncate text-base font-bold kamali-brand">{shopName}</div>
+                <div className="text-[11px] text-muted-foreground">KAMIX</div>
+              </div>
+            </Link>
           </div>
           <div className="flex items-center gap-1.5">
             {loggedIn && !readOnly && (

@@ -14,7 +14,12 @@ function isCapacitor(): boolean {
 }
 
 type NativeSharePlugin = {
-  share?: (opts: { title?: string; text?: string; url?: string; dialogTitle?: string }) => Promise<unknown>;
+  share?: (opts: {
+    title?: string;
+    text?: string;
+    url?: string;
+    dialogTitle?: string;
+  }) => Promise<unknown>;
 };
 
 function nativeSharePlugin(): NativeSharePlugin | null {
@@ -48,6 +53,10 @@ async function copyTextSafe(text: string): Promise<boolean> {
       return false;
     }
   }
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  return copyTextSafe(text);
 }
 
 export function openExternal(url: string): void {
@@ -103,6 +112,13 @@ export function toIntlPhone(phone: string): string {
   return digits;
 }
 
+/** لینک تماس تلفنی از شماره خام (ارقام فارسی/فاصله حذف می‌شود) */
+export function telHref(phone: string): string {
+  const trimmed = phone.trim();
+  if (!trimmed) return "";
+  return `tel:${trimmed.replace(/[^\d+]/g, "")}`;
+}
+
 /**
  * قبلاً لینک فروشگاه برای پیامک کوتاه می‌شد، اما طبق نیاز فعلی کاربر باید
  * همیشه همان لینک اصلی استفاده شود. این تابع برای سازگاری باقی مانده و دیگر
@@ -146,7 +162,10 @@ export async function shareText(opts: {
   // اگر پنجره اشتراک باز نشد، حالا در همان کلیک متن را کپی می‌کنیم.
   copied = await copyTextSafe(combined);
 
-  const nav = typeof navigator !== "undefined" ? (navigator as Navigator & { share?: (d: ShareData) => Promise<void> }) : null;
+  const nav =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & { share?: (d: ShareData) => Promise<void> })
+      : null;
   if (nav?.share) {
     try {
       await nav.share({ title: opts.title, text: combined });

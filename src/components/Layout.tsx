@@ -1,13 +1,14 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useAuth } from "@/lib/AuthContext";
-import { ScanLine, Package, Receipt, History, Settings, LogOut, BarChart3, Users, WifiOff, CloudOff, UtensilsCrossed, GraduationCap, ListChecks, Wallet, Coins, Bell, LayoutGrid, LayoutTemplate, Boxes, X, DatabaseBackup, HelpCircle } from "lucide-react";
+import { ScanLine, Package, Receipt, History, Settings, LogOut, BarChart3, Users, WifiOff, CloudOff, UtensilsCrossed, GraduationCap, ListChecks, Wallet, Coins, Bell, LayoutGrid, LayoutTemplate, Boxes, X, DatabaseBackup, HelpCircle, Factory } from "lucide-react";
 import type { ReactNode } from "react";
 import { settings, students as studentsStore, studentStatus, reminders as remindersStore, dueReminderCount, useSyncState } from "@/lib/store";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { UserMenu } from "@/components/UserMenu";
-import { ReminderToast } from "@/components/ReminderToast";
+import { DueAlertsDialog } from "@/components/DueAlertsDialog";
 import { SmartAssistant } from "@/components/SmartAssistant";
 import { OnboardingTour } from "@/components/OnboardingTour";
+import { ApkWelcomeDialog } from "@/components/ApkWelcomeDialog";
 import { useState, useEffect } from "react";
 
 const nav = [
@@ -15,13 +16,14 @@ const nav = [
   { to: "/invoices",  label: "فاکتورها", icon: ListChecks, settingKey: null },
   { to: "/scan",      label: "اسکن",     icon: ScanLine, settingKey: null },
   { to: "/products",  label: "محصولات",  icon: Package,  settingKey: null },
-  { to: "/inventory", label: "انبار",    icon: Boxes,    settingKey: null },
+  { to: "/inventory", label: "انبار",    icon: Boxes,    settingKey: "trackInventory" },
   { to: "/menu",      label: "منو",      icon: UtensilsCrossed, settingKey: "showMenuFeature" },
   { to: "/customers", label: "مشتریان",  icon: Users,    settingKey: null },
   { to: "/expenses",  label: "هزینه‌ها", icon: Wallet,   settingKey: null },
   { to: "/reminders", label: "یادآوری",  icon: Bell,     settingKey: "showRemindersFeature" },
   { to: "/students",  label: "هنرجویان", icon: GraduationCap, settingKey: "showStudentsFeature" },
   { to: "/gold",      label: "طلا",      icon: Coins,    settingKey: "showGoldFeature" },
+  { to: "/production", label: "تولید",    icon: Factory,  settingKey: "showProductionFeature" },
   { to: "/history",   label: "تاریخچه",  icon: History,  settingKey: null },
   { to: "/reports",   label: "گزارش",    icon: BarChart3, settingKey: null },
   { to: "/invoice-design", label: "طراح فاکتور", icon: LayoutTemplate, settingKey: null },
@@ -39,7 +41,9 @@ export function Layout({ children }: { children: ReactNode }) {
   const visibleNav = nav.filter((item) => {
     if (item.settingKey === null) return true;
     // «یادآوری‌ها» به‌صورت پیش‌فرض فعال است — فقط با غیرفعال‌سازی صریح در تنظیمات پنهان می‌شود
-    if (item.settingKey === "showRemindersFeature") return appSettings.showRemindersFeature !== false;
+    if (item.settingKey === "showRemindersFeature" || item.settingKey === "trackInventory") {
+      return appSettings[item.settingKey] !== false;
+    }
     return !!appSettings[item.settingKey];
   });
   const { state, signOut } = useAuth();
@@ -145,12 +149,16 @@ export function Layout({ children }: { children: ReactNode }) {
 
       <main className="mx-auto max-w-3xl px-4 py-5">{children}</main>
 
-      {/* اعلان شناور یادآوری‌های سررسیدشده */}
-      {state.status === "authenticated" && appSettings.showRemindersFeature !== false && <ReminderToast />}
+      {/* پاپ‌آپ سررسید یادآوری و موعد تسویه مشتریان بدهکار */}
+      {state.status === "authenticated" && (
+        <DueAlertsDialog includeReminders={appSettings.showRemindersFeature !== false} />
+      )}
 
       {/* دستیار هوشمند صوتی — دکمه‌ی شناور + شیت پایین (کاملاً محلی، بدون AI/API) */}
       {state.status === "authenticated" && <SmartAssistant />}
 
+      {/* دانلود اپ برای تازه‌ثبت‌نام در سایت — قبل از تور آموزش */}
+      {state.status === "authenticated" && <ApkWelcomeDialog />}
       {/* تور شروع کار — لایه‌ی spotlight روی UI موجود، بدون تغییر منطق صفحات */}
       {state.status === "authenticated" && <OnboardingTour replayNonce={tourReplay} />}
 

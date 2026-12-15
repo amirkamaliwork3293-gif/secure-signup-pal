@@ -897,3 +897,96 @@ export const getPublicSettings = createServerFn({ method: "GET" }).handler(async
   publicSettingsCache = { at: Date.now(), value };
   return value;
 });
+
+function normalizeIranPhone(p: string): string {
+  return p.replace(/\s+/g, "").replace(/^\+98/, "0").replace(/^98/, "0");
+}
+
+// ─── Public: submit password recovery request ────────────────────────────────
+// فقط نام، نام خانوادگی و شماره ثبت می‌شود تا ادمین در پنل ببیند.
+// عوض کردن رمز از همین‌جا انجام نمی‌شود — ادمین از تب کاربران رمز را دستی تغییر می‌دهد.
+export const submitPasswordResetRequest = createServerFn({ method: "POST" })
+  .inputValidator((d: { first_name: string; last_name: string; phone: string }) => {
+    if (!d.first_name?.trim() || !d.last_name?.trim()) throw new Error("نام و نام خانوادگی الزامی است.");
+    const phone = normalizeIranPhone(d.phone || "");
+    if (!/^09\d{9}$/.test(phone)) throw new Error("شماره موبایل را به‌صورت ۰۹xxxxxxxxx وارد کنید.");
+    return {
+      first_name: d.first_name.trim(),
+      last_name: d.last_name.trim(),
+      phone,
+    };
+  })
+  .handler(async ({ data }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    const { data: recentRows } = await supabaseAdmin
+      .from("password_reset_requests")
+      .select("id")
+      .eq("phone", data.phone)
+      .eq("status", "pending")
+      .gte("created_at", new Date(Date.now() - 30 * 60 * 1000).toISOString())
+      .limit(1);
+    const recent = recentRows?.[0];
+    if (recent) {
+      return { id: recent.id as string, alreadyPending: true };
+    }
+
+    const insert = await supabaseAdmin
+      .from("password_reset_requests")
+      .insert({
+        first_name: data.first_name,
+        last_name: data.last_name,
+        phone: data.phone,
+        status: "pending",
+      })
+      .select("id")
+      .single();
+    if (insert.error) throw new Error(insert.error.message);
+    return { id: insert.data.id as string, alreadyPending: false };
+  });
+
+export type PasswordResetRequestRow = {
+  id: string;
+  first_name: string;
+  last_name: string;
+  phone: string;
+  status: "pending" | "resolved" | "rejected";
+  created_at: string;
+  reviewed_at: string | null;
+};
+
+export const adminListPasswordResetRequests = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    await assertAdmin(context.supabase, context.userId);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data, error } = await supabaseAdmin
+      .from("password_reset_requests")
+      .select("id, first_name, last_name, phone, status, created_at, reviewed_at")
+      .order("created_at", { ascending: false })
+      .limit(200);
+    if (error) throw new Error(error.message);
+    return (data ?? []) as PasswordResetRequestRow[];
+  });
+
+/** فقط وضعیت درخواست را «انجام شد» می‌کند — رمز را تغییر نمی‌دهد. */
+export const adminAckPasswordReset = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: { id: string }) => {
+    if (!d.id) throw new Error("شناسه درخواست لازم است.");
+    return d;
+  })
+  .handler(async ({ data, context }) => {
+    await assertAdmin(context.supabase, context.userId);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin
+      .from("password_reset_requests")
+      .update({
+        status: "resolved",
+        reviewed_at: new Date().toISOString(),
+        resolved_by: context.userId,
+      })
+      .eq("id", data.id);
+    if (error) throw new Error(error.message);
+    return { success: true };
+  });

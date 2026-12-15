@@ -10,6 +10,13 @@
  */
 
 import { COUNT_UNIT, isWeightUnit, type Product, type PaymentMethod } from "@/lib/store";
+import {
+  NUMBER_WORDS,
+  isCurrencyWord,
+  isMultiplierWord,
+  peelUnitPrice,
+  tokenToNumber,
+} from "@/lib/voice/fa-amount";
 
 export type ParsedCandidate = { product: Product; score: number };
 
@@ -28,9 +35,11 @@ export type ParsedItem = {
    * سطح اطمینان:
    *  - high: یک تطبیق واضح → افزودن مستقیم
    *  - low: چند تطبیق نزدیک یا واحد نامطمئن → نیاز به تایید کاربر
-   *  - none: محصولی یافت نشد
+   *  - none: محصولی در فهرست نبود — می‌توان به‌صورت ردیف آزاد ثبت کرد
    */
   confidence: "high" | "low" | "none";
+  /** قیمت واحد گفته‌شده («هر عدد یک میلیون») — اگر نباشد از قیمت کالا استفاده می‌شود */
+  unitPrice?: number;
   /** کسر وزنی برای محصول عددی گفته شده (مثلاً «ربع» برای کالای عددی) → نیاز به تایید واحد */
   needsUnitConfirm?: boolean;
 };
@@ -38,6 +47,8 @@ export type ParsedItem = {
 export type ParseResult = {
   items: ParsedItem[];
   customerName?: string;
+  /** موبایل ایرانی نرمال‌شده (۰۹xxxxxxxxx) اگر در جمله گفته شده باشد */
+  customerPhone?: string;
   paymentMethod?: PaymentMethod;
 };
 
@@ -78,49 +89,6 @@ export function normalizeFa(input: string): string {
 }
 
 // ─── اعداد و کسرها ────────────────────────────────────────────────────────────
-
-const NUMBER_WORDS: Record<string, number> = {
-  صفر: 0,
-  یک: 1,
-  یه: 1,
-  دو: 2,
-  سه: 3,
-  چهار: 4,
-  چار: 4,
-  پنج: 5,
-  پنح: 5,
-  شش: 6,
-  شیش: 6,
-  هفت: 7,
-  هشت: 8,
-  نه: 9,
-  ده: 10,
-  یازده: 11,
-  دوازده: 12,
-  سیزده: 13,
-  چهارده: 14,
-  پانزده: 15,
-  پونزده: 15,
-  شانزده: 16,
-  شونزده: 16,
-  هفده: 17,
-  هجده: 18,
-  هیجده: 18,
-  نوزده: 19,
-  بیست: 20,
-  // صدگان — برای مقادیر گرمی مثل «سیصد گرم» یا «هفتصد گرم» ضروری است
-  صد: 100,
-  دویست: 200,
-  سیصد: 300,
-  چهارصد: 400,
-  پانصد: 500,
-  پونصد: 500,
-  ششصد: 600,
-  هفتصد: 700,
-  هشتصد: 800,
-  نهصد: 900,
-  هزار: 1000,
-};
 
 /** کلمات کسری وزنی → مقدار به کیلوگرم */
 const FRACTION_KG: Record<string, number> = {
@@ -174,6 +142,15 @@ const STOPWORDS = new Set([
   "کن",
   "میخوام",
   "خواستم",
+  "قیمت",
+  "تومان",
+  "تومن",
+  "ریال",
+  "هر",
+  "میلیون",
+  "ملیون",
+  "هزار",
+  "میلیارد",
 ]);
 
 // ─── استخراج مشتری و روش پرداخت ───────────────────────────────────────────────
@@ -194,15 +171,174 @@ function extractPaymentMethod(s: string): { method?: PaymentMethod; rest: string
   return { method, rest: rest.replace(/\s+/g, " ").trim() };
 }
 
-function extractCustomer(s: string): { name?: string; rest: string } {
-  // «برای رضا» / «واسه آقای رضایی» — حداکثر دو توکن بعد از «برای/واسه»
-  const m = s.match(/(?:برای|واسه|به اسم)\s+(\S+(?:\s+\S+)?)/);
-  if (!m) return { rest: s };
-  const name = m[1].trim();
-  const rest = (s.slice(0, m.index) + " " + s.slice((m.index ?? 0) + m[0].length))
-    .replace(/\s+/g, " ")
+const NAME_HONORIFICS = new Set([
+  "اقا",
+  "اقای",
+  "خانم",
+  "خانوم",
+  "جناب",
+  "حاج",
+  "حاجی",
+  "مهندس",
+  "دکتر",
+  "سید",
+  "استاد",
+  "سرکار",
+]);
+
+const CUSTOMER_STOP = new Set([
+  "با",
+  "شماره",
+  "تلفن",
+  "موبایل",
+  "همراه",
+  "نسیه",
+  "نقد",
+  "نقدی",
+  "کارت",
+  "کارتخوان",
+  "و",
+]);
+
+/** موبایل ایرانی → ۰۹xxxxxxxxx (ارقام جمله قبلاً لاتین شده‌اند) */
+function compactIranMobile(raw: string): string | undefined {
+  const d = raw.replace(/\s+/g, "");
+  let national = d;
+  if (d.startsWith("98") && d.length === 12) national = "0" + d.slice(2);
+  else if (/^9\d{9}$/.test(d)) national = "0" + d;
+  return /^09\d{9}$/.test(national) ? national : undefined;
+}
+
+function extractPhone(s: string): { phone?: string; rest: string } {
+  const keyword = s.match(
+    /(?:با\s+)?(?:شماره\s+)?(?:تلفن|موبایل|همراه)(?:\s+شماره)?\s*((?:98|0)?9(?:\s*\d){9})/,
+  );
+  const withNumber = keyword
+    ? null
+    : s.match(/با\s+شماره\s*((?:98|0)?9(?:\s*\d){9})/);
+  const hit = keyword || withNumber;
+  if (hit) {
+    const phone = compactIranMobile(hit[1]);
+    if (phone) {
+      const rest = (s.slice(0, hit.index) + " " + s.slice((hit.index ?? 0) + hit[0].length))
+        .replace(/\s+/g, " ")
+        .trim();
+      return { phone, rest };
+    }
+  }
+  if (/(برای|واسه|به اسم|به نام|اقای|اقا|خانم|خانوم|شماره|تلفن)/.test(s)) {
+    const end = s.match(/((?:98|0)?9(?:\s*\d){9})\s*$/);
+    if (end) {
+      const phone = compactIranMobile(end[1]);
+      if (phone) return { phone, rest: s.slice(0, end.index).replace(/\s+/g, " ").trim() };
+    }
+  }
+  return { rest: s };
+}
+
+/** موبایل گفته‌شده در جمله، نرمال به ۰۹xxxxxxxxx */
+export function extractSpokenMobile(input: string): string | undefined {
+  return extractPhone(normalizeFa(input)).phone;
+}
+
+export function stripSpokenMobile(input: string): string {
+  const phone = extractSpokenMobile(input);
+  let s = normalizeFa(input);
+  s = s.replace(/(?:با\s+)?(?:شماره\s+)?(?:تلفن|موبایل|همراه)(?:\s+شماره)?/g, " ");
+  if (phone) {
+    const bare = phone.replace(/^0/, "");
+    s = s.replace(new RegExp(`(?:98|0)?${bare}`, "g"), " ");
+  } else {
+    s = s.replace(/(?:98|0)?9\d{9}/g, " ");
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function hasQuantityCue(s: string): boolean {
+  if (/\d+(\.\d+)?\s*(تا|عدد|کیلو|گرم|دونه|دونا)/.test(s)) return true;
+  const tokens = s.split(" ").filter(Boolean);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (!(tokens[i] in NUMBER_WORDS) && !/^\d+(\.\d+)?$/.test(tokens[i])) continue;
+    if (COUNT_WORDS.has(tokens[i + 1]) || KILO_WORDS.has(tokens[i + 1]) || GRAM_WORDS.has(tokens[i + 1]))
+      return true;
+  }
+  return false;
+}
+
+function isNameStop(t: string): boolean {
+  if (t in NUMBER_WORDS) return true;
+  if (/^\d+(\.\d+)?$/.test(t)) return true;
+  if (COUNT_WORDS.has(t) || KILO_WORDS.has(t) || GRAM_WORDS.has(t)) return true;
+  if (t in FRACTION_KG) return true;
+  return CUSTOMER_STOP.has(t);
+}
+
+function takePersonName(tokens: string[]): { name: string; used: number } {
+  let i = 0;
+  while (i < tokens.length && NAME_HONORIFICS.has(tokens[i])) i++;
+  const start = i;
+  while (i < tokens.length && i - start < 4) {
+    if (NAME_HONORIFICS.has(tokens[i])) {
+      i++;
+      continue;
+    }
+    if (isNameStop(tokens[i])) break;
+    i++;
+  }
+  const name = tokens
+    .slice(start, i)
+    .filter((t) => !NAME_HONORIFICS.has(t))
+    .join(" ")
     .trim();
-  return { name, rest };
+  return { name, used: i };
+}
+
+function findCustomerMarker(tokens: string[]): { index: number; length: number } | null {
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === "برای" || tokens[i] === "واسه") return { index: i, length: 1 };
+    if (tokens[i] === "به" && (tokens[i + 1] === "اسم" || tokens[i + 1] === "نام")) {
+      return { index: i, length: 2 };
+    }
+  }
+  return null;
+}
+
+/**
+ * نام مشتری و تلفن را از جمله جدا می‌کند تا وارد تجزیه‌ی کالا نشوند.
+ * «برای آقای امیر احمدی با شماره تلفن ۰۹۱۲…» → نام «امیر احمدی» + تلفن.
+ * «برای رضا دو تا نان» همچنان فقط «رضا» را برمی‌دارد (عدد/تا مرز نام است).
+ */
+function extractCustomer(s: string): { name?: string; phone?: string; rest: string } {
+  const ph = extractPhone(s);
+  const tokens = ph.rest.split(" ").filter(Boolean);
+  const marker = findCustomerMarker(tokens);
+  if (marker) {
+    const after = tokens.slice(marker.index + marker.length);
+    const taken = takePersonName(after);
+    const rest = [
+      ...tokens.slice(0, marker.index),
+      ...after.slice(Math.max(taken.used, 0)),
+    ]
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return { name: taken.name || undefined, phone: ph.phone, rest };
+  }
+
+  // دنباله‌ی فقط مشتری: «آقای امیر احمدی با شماره …» بدون «برای»
+  const honIdx = tokens.findIndex((t) => NAME_HONORIFICS.has(t));
+  if (honIdx >= 0 && (ph.phone || !hasQuantityCue(ph.rest))) {
+    const taken = takePersonName(tokens.slice(honIdx));
+    if (taken.name) {
+      const rest = [...tokens.slice(0, honIdx), ...tokens.slice(honIdx + taken.used)]
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return { name: taken.name, phone: ph.phone, rest };
+    }
+  }
+
+  return { phone: ph.phone, rest: ph.rest };
 }
 
 // ─── تجزیه‌ی یک بخش (clause) به مقدار/واحد/عبارت محصول ────────────────────────
@@ -347,21 +483,54 @@ export function scoreProduct(phrase: string, productName: string): number {
   const b = normalizeFa(productName);
   if (!a || !b) return 0;
 
+  const at = a.split(" ").filter(Boolean);
+  const bt = b.split(" ").filter(Boolean);
+
   let score: number;
   if (a === b) {
+    // کل عبارت دقیقاً همان نام محصول است
     score = 1;
-  } else if (b.includes(a) || a.includes(b)) {
-    score = 0.85;
+  } else if (b.startsWith(a)) {
+    // نام محصول با کل عبارت گفته‌شده شروع می‌شود (مثلاً «گلس آیفون ۱۳»)
+    score = 0.96;
+  } else if (b.includes(a)) {
+    // کل عبارت به‌صورت پیوسته در نام محصول هست — حتی اگر کلمه‌ی دوم/سوم باشد
+    score = 0.9;
   } else {
-    const at = a.split(" ").filter(Boolean);
-    const bt = b.split(" ").filter(Boolean);
     if (at.length === 0 || bt.length === 0) return 0;
+    const tokenHit = (tok: string) =>
+      bt.some((x) => x === tok || x.includes(tok) || tok.includes(x));
     let hits = 0;
-    for (const tok of at) {
-      if (bt.some((x) => x === tok || x.includes(tok) || tok.includes(x))) hits++;
+    let laterHits = 0;
+    at.forEach((tok, i) => {
+      if (tokenHit(tok)) {
+        hits++;
+        if (i > 0) laterHits++;
+      }
+    });
+    if (hits === 0) return 0;
+
+    const allPresent = hits === at.length;
+    const inOrder = (() => {
+      let pos = 0;
+      for (const tok of at) {
+        const i = bt.findIndex((x, idx) => idx >= pos && (x === tok || x.includes(tok) || tok.includes(x)));
+        if (i < 0) return false;
+        pos = i + 1;
+      }
+      return true;
+    })();
+
+    if (allPresent && at.length > 1) {
+      score = inOrder ? 0.82 : 0.72;
+    } else if (allPresent) {
+      score = 0.7;
+    } else {
+      const overlap = hits / Math.max(at.length, bt.length);
+      // تطبیق فقط کلمه‌ی اول در عبارت چندکلمه‌ای نباید برنده‌ی جستجو باشد
+      const firstOnly = at.length > 1 && hits === 1 && laterHits === 0;
+      score = firstOnly ? overlap * 0.35 : overlap >= 0.5 ? 0.5 + overlap * 0.25 : overlap * 0.5;
     }
-    const overlap = hits / Math.max(at.length, bt.length);
-    score = overlap >= 0.5 ? 0.5 + overlap * 0.3 : overlap * 0.6;
   }
 
   // اگر عبارتِ گفته‌شده شامل عدد باشد (مثلاً «شماره ۱۷» یا «سایز ۴۲»)، همان عدد
@@ -428,14 +597,20 @@ function reconcile(
  * برای تشخیص مرز بین دو قلم کالا وقتی فروشنده بدون «و» پشت سر هم می‌گوید
  * (مثلاً «۲ تا شیر ۳ تا پنیر صبا ۴ تا دستمال»).
  */
+function isInsideMoneyPhrase(tokens: string[], idx: number): boolean {
+  const from = Math.max(0, idx - 3);
+  const to = Math.min(tokens.length, idx + 4);
+  for (let i = from; i < to; i++) {
+    if (isMultiplierWord(tokens[i]) || isCurrencyWord(tokens[i]) || tokens[i] === "قیمت") return true;
+  }
+  return false;
+}
+
 function isQuantityStarter(tokens: string[], idx: number): boolean {
   const t = tokens[idx];
+  if (isInsideMoneyPhrase(tokens, idx)) return false;
   if (t in NUMBER_WORDS || t in FRACTION_KG) return true;
   if (/^\d+(\.\d+)?$/.test(t)) {
-    // یک رقم فقط وقتی «شروع مقدار قلم بعدی» تلقی می‌شود که بلافاصله یک واحد
-    // شمارشی/وزنی (تا/عدد/کیلو/گرم/...) بعدش بیاید (مثل «۳ تا پنیر»)؛ وگرنه رقمی
-    // مثل «۱۷» در «روژلب شماره ۱۷ شامپو» بخشی از نام/سایز کالای قبلی است، نه
-    // شروع یک قلم جدید.
     const next = tokens[idx + 1];
     return !!(next && isUnitOrCountWord(next));
   }
@@ -513,14 +688,24 @@ function splitIntoClauses(body: string): string[] {
     for (const part of parts) {
       const firstWord = part.split(" ")[0];
       const isFractionContinuation = merged.length > 0 && firstWord in FRACTION_KG;
-      // ادامه‌ی مقدار وزنی مرکب («دو کیلو و هفتصد گرم گوجه») — وقتی بخش قبلی
-      // هنوز فقط عدد/واحد بوده (نام کالایی نداشته) و بخش بعدی هم با یک عدد
-      // شروع می‌شود، این دو باید یک قلم واحد به‌حساب بیایند.
+      const prev = merged[merged.length - 1];
       const isWeightContinuation =
         merged.length > 0 &&
-        isQuantityOnlyBuffer(merged[merged.length - 1]) &&
+        isQuantityOnlyBuffer(prev) &&
         (/^\d+(\.\d+)?$/.test(firstWord) || firstWord in NUMBER_WORDS);
-      if (isFractionContinuation || isWeightContinuation) {
+      const isMoneyContinuation =
+        merged.length > 0 &&
+        (() => {
+          const prevToks = prev.split(" ").filter(Boolean);
+          const last = prevToks[prevToks.length - 1];
+          return (
+            (isMultiplierWord(last) || tokenToNumber(last) !== undefined || isCurrencyWord(last)) &&
+            (tokenToNumber(firstWord) !== undefined ||
+              isMultiplierWord(firstWord) ||
+              isCurrencyWord(firstWord))
+          );
+        })();
+      if (isFractionContinuation || isWeightContinuation || isMoneyContinuation) {
         merged[merged.length - 1] = `${merged[merged.length - 1]} و ${part}`;
       } else {
         merged.push(part);
@@ -546,24 +731,29 @@ export function parseVoiceText(rawTranscript: string, products: Product[]): Pars
 
   const items: ParsedItem[] = [];
   for (const clause of clauses) {
-    const parsed = parseClause(clause);
+    const tokens = clause.split(" ").filter(Boolean);
+    const peeled = peelUnitPrice(tokens);
+    const parsed = parseClause(peeled.rest.join(" "));
     if (!parsed.productPhrase) continue;
 
     const candidates = matchProducts(parsed.productPhrase, products);
+    const quantity = parsed.count ?? parsed.weightKg ?? 1;
+    const unit =
+      parsed.spokenUnit === "kg"
+        ? "کیلوگرم"
+        : parsed.spokenUnit === "gram"
+          ? "گرم"
+          : COUNT_UNIT;
 
     if (candidates.length === 0) {
       items.push({
         rawClause: clause,
         productPhrase: parsed.productPhrase,
-        quantity: parsed.count ?? parsed.weightKg ?? 1,
-        unit:
-          parsed.spokenUnit === "kg"
-            ? "کیلوگرم"
-            : parsed.spokenUnit === "gram"
-              ? "گرم"
-              : COUNT_UNIT,
+        quantity,
+        unit,
         candidates: [],
         confidence: "none",
+        unitPrice: peeled.unitPrice,
       });
       continue;
     }
@@ -571,7 +761,6 @@ export function parseVoiceText(rawTranscript: string, products: Product[]): Pars
     const best = candidates[0];
     const rec = reconcile(parsed, best.product);
 
-    // اطمینان: تطبیق واضح وقتی بهترین امتیاز بالا و به‌اندازه‌ی کافی جلوتر از دومی باشد
     const second = candidates[1];
     const clearWinner = best.score >= 0.6 && (!second || best.score - second.score >= 0.2);
     const confidence: ParsedItem["confidence"] =
@@ -585,12 +774,14 @@ export function parseVoiceText(rawTranscript: string, products: Product[]): Pars
       candidates,
       confidence,
       needsUnitConfirm: rec.needsUnitConfirm,
+      unitPrice: peeled.unitPrice,
     });
   }
 
   return {
     items,
     customerName: cust.name,
+    customerPhone: cust.phone,
     paymentMethod: pay.method,
   };
 }

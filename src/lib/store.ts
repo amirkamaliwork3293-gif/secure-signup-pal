@@ -2,6 +2,13 @@ import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { invoiceTotals, purchaseTotals } from "@/lib/invoice-math";
 import { namesReferToSamePerson } from "@/lib/search";
+import {
+  stockDeltasForSoldItems,
+  expandRecipeForQty,
+  ingredientsUsedOnSale,
+  type RecipeIngredient,
+  type ProductionEvent,
+} from "@/lib/production";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -30,6 +37,11 @@ export type Product = {
   wholesaleMinQty?: number;
   /** تاریخ انقضا (timestamp میلی‌ثانیه) — کاملاً اختیاری */
   expiryAt?: number;
+  /**
+   * فرمول تولید اختیاری: مواد لازم برای ساخت یک واحد از این محصول.
+   * اگر خالی باشد، فروش فقط موجودی خود محصول را کم می‌کند.
+   */
+  recipe?: RecipeIngredient[];
 };
 
 export const COUNT_UNIT = "عدد";
@@ -118,6 +130,28 @@ export type CustomerInfo = {
 
 export type PaymentMethod = "cash" | "card" | "credit" | "check";
 
+/**
+ * یک برگ چک دریافتی — منطبق با روال صیادی ایران.
+ * تاریخ سررسید به‌صورت ISO (YYYY-MM-DD) یا شمسی (YYYY/MM/DD) ذخیره می‌شود.
+ */
+export type InvoiceCheque = {
+  id: string;
+  /** مبلغ این برگ چک (تومان) */
+  amount: number;
+  /** شماره سریال چک (اختیاری) */
+  serial?: string;
+  /** شناسه صیادی ۱۶ رقمی */
+  sayadi?: string;
+  /** نام بانک عهده */
+  bankName?: string;
+  /** تاریخ سررسید */
+  dueDate?: string;
+  /** نام صادرکننده / عهده (معمولاً مشتری) */
+  drawerName?: string;
+  /** شماره حساب عهده (اختیاری) */
+  accountNumber?: string;
+};
+
 export const PAYMENT_LABEL: Record<PaymentMethod, string> = {
   cash: "نقد",
   card: "کارت",
@@ -141,12 +175,18 @@ export type Invoice = {
   paymentMethod?: PaymentMethod;
   /** مبلغ نقد پرداخت‌شده (برای نسیهٔ جزئی یا فاکتور چک با پیش‌پرداخت نقدی) */
   paidAmount?: number;
-  /** مبلغ چک صادرشده توسط مشتری (برای روش پرداخت «چک») */
+  /** مبلغ چک صادرشده توسط مشتری (برای روش پرداخت «چک») — مجموع چک‌ها */
   checkAmount?: number;
-  /** شماره چک — اختیاری */
+  /** شماره چک — اختیاری؛ برای سازگاری با فاکتورهای قدیمیِ تک‌چکی */
   checkNumber?: string;
-  /** تاریخ سررسید چک (ISO) — اختیاری */
+  /** تاریخ سررسید چک (ISO یا شمسی YYYY/MM/DD) — اختیاری؛ سررسیدِ زودترین چک */
   checkDueDate?: string;
+  /**
+   * فهرست چک‌های دریافتی برای یک خرید (سیستم صیادی ایران).
+   * مشتری ممکن است چند برگ چک با سررسیدهای مختلف بدهد.
+   * فیلدهای checkAmount / checkNumber / checkDueDate برای سازگاری نگه داشته شده‌اند.
+   */
+  cheques?: InvoiceCheque[];
   /** توضیحات اختیاری فاکتور — در صورت وجود، روی فاکتور چاپی/PDF/اشتراک‌گذاری هم نمایش داده می‌شود */
   notes?: string;
   /** جمع اقلام پیش از تخفیف کل فاکتور */
@@ -162,7 +202,18 @@ export type Invoice = {
    * کلید = شناسه‌ی فیلد در قالب فاکتور.
    */
   customFields?: Record<string, string>;
+  /**
+   * عنوان سند چاپی — مثلاً «پیش‌فاکتور». خالی یعنی همان «فاکتور فروش».
+   * روی فاکتور ثبت‌شده در تاریخچه ذخیره نمی‌شود.
+   */
+  documentTitle?: string;
 };
+
+/** عنوان نمایشی سند فاکتور (چاپ / پیش‌نمایش / PDF) */
+export function invoiceDocumentTitle(inv: Pick<Invoice, "documentTitle">): string {
+  const t = inv.documentTitle?.trim();
+  return t || "فاکتور فروش";
+}
 
 // ─── Purchase invoices (خرید از تامین‌کننده) ─────────────────────────────────
 
@@ -229,11 +280,72 @@ export type Customer = {
   note?: string;
   createdAt: number;
   txs: CustomerTx[];
+  /**
+   * تاریخ تسویه توافقی (اختیاری) به‌صورت شمسی YYYY/MM/DD.
+   * اگر مانده بدهی صفر شود، هنگام ثبت پرداخت پاک می‌شود.
+   */
+  settlementDate?: string;
 };
 
 /** مانده حساب مشتری: مثبت یعنی بدهکار است */
 export function customerBalance(c: Customer): number {
   return c.txs.reduce((s, t) => s + (t.type === "debt" ? t.amount : -t.amount), 0);
+}
+
+/** وضعیت هشدار موعد تسویه مشتری بدهکار */
+export type SettlementAlertKind = "overdue" | "today" | "tomorrow";
+
+/** فاصله روز تا تاریخ شمسی YYYY/MM/DD (منفی = گذشته). نامعتبر → null */
+export function jalaliDaysFromToday(dateStr?: string): number | null {
+  if (!dateStr) return null;
+  const p = parseJalaliInput(dateStr);
+  if (!p) return null;
+  return Math.round((jalaliToTimestamp(p.jy, p.jm, p.jd, 0, 0) - todayStartTs()) / 86_400_000);
+}
+
+/**
+ * اگر مشتری بدهکار باشد و تاریخ تسویه امروز، فردا یا عقب‌افتاده باشد،
+ * نوع هشدار را برمی‌گرداند؛ در غیر این صورت null.
+ */
+export function settlementAlertKind(c: Customer): SettlementAlertKind | null {
+  if (customerBalance(c) <= 0) return null;
+  const days = jalaliDaysFromToday(c.settlementDate);
+  if (days == null) return null;
+  if (days < 0) return "overdue";
+  if (days === 0) return "today";
+  if (days === 1) return "tomorrow";
+  return null;
+}
+
+/** مشتریان بدهکاری که موعد تسویه‌شان امروز، فردا یا گذشته است */
+export function dueSettlementCustomers(list: Customer[]): Array<{
+  customer: Customer;
+  kind: SettlementAlertKind;
+}> {
+  const rank: Record<SettlementAlertKind, number> = { overdue: 0, today: 1, tomorrow: 2 };
+  return list
+    .map((customer) => {
+      const kind = settlementAlertKind(customer);
+      return kind ? { customer, kind } : null;
+    })
+    .filter((x): x is { customer: Customer; kind: SettlementAlertKind } => x != null)
+    .sort(
+      (a, b) =>
+        rank[a.kind] - rank[b.kind] || customerBalance(b.customer) - customerBalance(a.customer),
+    );
+}
+
+/** متن آماده‌ی پیامک یادآور بدهی — قابل ویرایش قبل از ارسال نیمه‌دستی */
+export function buildDebtReminderText(c: Customer, shopName: string): string {
+  const amount = customerBalance(c);
+  const due = c.settlementDate ? formatJalaliYmd(c.settlementDate) : "";
+  const dueLine = due ? `\nموعد تسویه: ${due}` : "";
+  return (
+    `سلام ${customerFullName(c)} عزیز،\n` +
+    `یادآور بدهی شما به ${shopName || "فروشگاه ما"}:\n` +
+    `مبلغ: ${formatToman(amount)}${dueLine}\n` +
+    `لطفاً در اولین فرصت نسبت به تسویه اقدام بفرمایید. با تشکر.`
+  );
 }
 
 export function customerFullName(c: Customer): string {
@@ -262,9 +374,11 @@ const CUSTOMERS_KEY = "acc.customers.v1";
 const STUDENTS_KEY = "acc.students.v1";
 const PURCHASES_KEY = "acc.purchases.v1";
 const EXPENSES_KEY = "acc.expenses.v1";
+const MANUAL_LEDGER_KEY = "acc.manual_ledger.v1";
 const REMINDERS_KEY = "acc.reminders.v1";
 const ACCOUNTS_KEY = "acc.accounts.v1";
 const ACCOUNT_TXS_KEY = "acc.account_txs.v1";
+const PRODUCTION_KEY = "acc.production.v1";
 export const STORAGE_SCOPE_KEY = "kamali.auth.scope.v1";
 // Persisted set of cloud field names that have local changes not yet confirmed
 // synced to the server. Survives reloads so offline edits are never dropped.
@@ -273,9 +387,20 @@ const CLOUD_DIRTY_KEY = "acc.cloudDirty.v1";
 // Mapping of localStorage key -> cloud column name in user_data
 const CLOUD_FIELDS: Record<
   string,
-  | "products" | "categories" | "invoices" | "current_invoice" | "settings"
-  | "customers" | "students" | "purchases" | "expenses" | "reminders"
-  | "accounts" | "account_txs"
+  | "products"
+  | "categories"
+  | "invoices"
+  | "current_invoice"
+  | "settings"
+  | "customers"
+  | "students"
+  | "purchases"
+  | "expenses"
+  | "manual_ledger"
+  | "reminders"
+  | "accounts"
+  | "account_txs"
+  | "production"
 > = {
   [PRODUCTS_KEY]: "products",
   [CATEGORIES_KEY]: "categories",
@@ -286,9 +411,11 @@ const CLOUD_FIELDS: Record<
   [STUDENTS_KEY]: "students",
   [PURCHASES_KEY]: "purchases",
   [EXPENSES_KEY]: "expenses",
+  [MANUAL_LEDGER_KEY]: "manual_ledger",
   [REMINDERS_KEY]: "reminders",
   [ACCOUNTS_KEY]: "accounts",
   [ACCOUNT_TXS_KEY]: "account_txs",
+  [PRODUCTION_KEY]: "production",
 };
 
 // Reverse map: cloud column name -> local storage key
@@ -336,7 +463,17 @@ export type AppSettings = {
   showGoldFeature?: boolean;
   /** نمایش بخش «یادآوری‌ها» (پیگیری مشتریان و وظایف) در نوار پایین — پیش‌فرض فعال */
   showRemindersFeature?: boolean;
-  /** واحد نمایش مبالغ — پیش‌فرض تومان؛ مبالغ همیشه به تومان ذخیره می‌شوند */
+  /**
+   * نمایش بخش «تولید و فرمول» — پیش‌فرض غیرفعال تا برای فروشگاه‌هایی
+   * که تولید ندارند برنامه شلوغ نشود.
+   */
+  showProductionFeature?: boolean;
+  /**
+   * پیگیری موجودی انبار. پیش‌فرض فعال است.
+   * اگر false باشد موجودی هنگام ثبت فاکتور کم نمی‌شود و بخش انبار پنهان است.
+   */
+  trackInventory?: boolean;
+  /** واحد نمایش و ورود مبالغ — پیش‌فرض تومان؛ ذخیره همیشه به تومان است */
   currencyUnit?: "toman" | "rial";
   /** چیدمان سفارشی فاکتور چاپی (طراح فاکتور) — ساختار در ‎@/lib/invoice-template‎ */
   invoiceTemplate?: { [key: string]: JsonValue };
@@ -358,10 +495,21 @@ export type AppSettings = {
    * کاربران قدیمی صریحاً false می‌شوند تا تور هیچ‌وقت برایشان باز نشود.
    */
   onboardingEligible?: boolean;
+  /**
+   * پنجره‌ی «دانلود اپ» قبل از آموزش برای کاربر تازه‌ثبت‌نام در سایت.
+   * true یعنی دیده/بسته شده و دیگر نشان داده نشود.
+   */
+  apkWelcomeDismissed?: boolean;
 };
 
 /** مقدار سازگار با JSON — برای فیلدهای آزادِ ذخیره‌شده در ابر */
-export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue };
 
 const DEFAULT_SETTINGS: AppSettings = {
   shopName: "فروشگاه من",
@@ -372,6 +520,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   showStudentsFeature: false,
   showGoldFeature: false,
   showRemindersFeature: true,
+  showProductionFeature: false,
+  trackInventory: true,
 };
 
 function getStorageScope() {
@@ -630,6 +780,20 @@ async function flushCloudPush() {
         .upsert(payload as never, { onConflict: "user_id" });
       error = retry.error;
     }
+    if (error && /production/.test(error.message) && "production" in payload) {
+      delete payload.production;
+      const retry = await supabase
+        .from("user_data")
+        .upsert(payload as never, { onConflict: "user_id" });
+      error = retry.error;
+    }
+    if (error && /manual_ledger/.test(error.message) && "manual_ledger" in payload) {
+      delete payload.manual_ledger;
+      const retry = await supabase
+        .from("user_data")
+        .upsert(payload as never, { onConflict: "user_id" });
+      error = retry.error;
+    }
     if (error) throw error;
     // Success: clear only the field values we actually pushed, and only if
     // they haven't been re-written to a newer value while the upsert was in
@@ -697,7 +861,9 @@ export async function hydrateFromCloud(userId: string) {
           if (raw == null) continue;
           pendingPush[field] = JSON.parse(raw);
           markDirty([field]);
-        } catch { /* مقدار خراب — نادیده */ }
+        } catch {
+          /* مقدار خراب — نادیده */
+        }
       }
       markCloudHydrated();
       return; // بلوک finally صف را flush می‌کند
@@ -726,6 +892,8 @@ export async function hydrateFromCloud(userId: string) {
     overwrite("reminders", REMINDERS_KEY, (data as Record<string, unknown>).reminders);
     overwrite("accounts", ACCOUNTS_KEY, (data as Record<string, unknown>).accounts);
     overwrite("account_txs", ACCOUNT_TXS_KEY, (data as Record<string, unknown>).account_txs);
+    overwrite("production", PRODUCTION_KEY, (data as Record<string, unknown>).production);
+    overwrite("manual_ledger", MANUAL_LEDGER_KEY, (data as Record<string, unknown>).manual_ledger);
     markCloudHydrated();
   } catch (e) {
     console.error("[store] hydrate failed", e);
@@ -768,7 +936,10 @@ if (typeof window !== "undefined") {
   window.addEventListener("online", () => {
     if (!cloudUserId) return;
     retryDelay = 5000;
-    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (Object.keys(pendingPush).length > 0) {
       flushCloudPush();
     }
@@ -779,7 +950,10 @@ if (typeof window !== "undefined") {
   // اجرای بعدی برنامه دوباره می‌فرستد — پس در بدترین حالت هم چیزی گم نمی‌شود.)
   const flushNow = () => {
     if (!cloudUserId || Object.keys(pendingPush).length === 0) return;
-    if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+      pushTimer = null;
+    }
     void flushCloudPush();
   };
   document.addEventListener("visibilitychange", () => {
@@ -802,7 +976,12 @@ export function useStore<T>(key: string, fallback: T): [T, (v: T | ((p: T) => T)
         return;
       }
       const detail = (
-        e as CustomEvent<{ key?: string; baseKey?: string; scopeChanged?: boolean; value?: unknown }>
+        e as CustomEvent<{
+          key?: string;
+          baseKey?: string;
+          scopeChanged?: boolean;
+          value?: unknown;
+        }>
       ).detail;
       if (detail?.scopeChanged) {
         setState(read(key, fallback));
@@ -925,24 +1104,17 @@ function useBoard(): [
  * می‌شود — نه کل مقدار از نو.
  */
 function reconcileStockForInvoiceEdit(oldItems: InvoiceItem[], newItems: InvoiceItem[]) {
-  const deltaByProduct = new Map<string, number>();
-  for (const it of oldItems) {
-    if (!it.productId) continue;
-    deltaByProduct.set(it.productId, (deltaByProduct.get(it.productId) || 0) - it.quantity);
-  }
-  for (const it of newItems) {
-    if (!it.productId) continue;
-    deltaByProduct.set(it.productId, (deltaByProduct.get(it.productId) || 0) + it.quantity);
-  }
-  if (deltaByProduct.size === 0) return;
-  const list = read<Product[]>(PRODUCTS_KEY, []);
+  const catalog = read<Product[]>(PRODUCTS_KEY, []);
+  const oldDeltas = stockDeltasForSoldItems(oldItems, catalog);
+  const newDeltas = stockDeltasForSoldItems(newItems, catalog);
+  const ids = new Set([...oldDeltas.keys(), ...newDeltas.keys()]);
+  if (ids.size === 0) return;
   let changed = false;
-  const next = list.map((p) => {
-    const delta = deltaByProduct.get(p.id);
+  const next = catalog.map((p) => {
+    const delta = (newDeltas.get(p.id) || 0) - (oldDeltas.get(p.id) || 0);
     if (!delta) return p;
     changed = true;
-    // delta مثبت یعنی تعداد فروخته‌شده بیشتر شده → از انبار کم می‌شود
-    // delta منفی یعنی تعداد کم شده → به انبار برمی‌گردد
+    // delta مثبت یعنی فروش بیشتر شده → از انبار کم می‌شود
     return { ...p, stock: Math.max(0, (p.stock || 0) - delta) };
   });
   if (changed) products.save(next);
@@ -1047,11 +1219,8 @@ export const invoice = {
 
   useHistory: () => useStore<Invoice[]>(HISTORY_KEY, []),
   getHistory: () => read<Invoice[]>(HISTORY_KEY, []),
-  archive: (inv: Invoice) => {
+  archive: (inv: Invoice): Invoice => {
     const hist = read<Invoice[]>(HISTORY_KEY, []);
-    // کسر موجودی در یک نوشتن اتمی — تا تعداد در «محصولات» و «انبار» یکی بماند
-    // و اگر یک کالا چند ردیف داشته باشد، موجودی دوبار از روی دادهٔ کهنه کم نشود.
-    reconcileStockForInvoiceEdit([], inv.items);
     // تاریخ/ساعت فاکتور را در لحظه‌ی ثبت نهایی می‌زنیم، نه در لحظه‌ی باز شدن تب
     // هم روی آبجکت اصلی می‌نویسیم تا فراخوان‌های بعدی (مثل ثبت بدهی مشتری) هم
     // همین تاریخ را ببینند و بین «تاریخچه» و «دفتر بدهی مشتری» اختلاف نیفتد.
@@ -1059,7 +1228,18 @@ export const invoice = {
     inv.createdAt = finalizedAt;
     // بازمحاسبه‌ی نهایی: مبلغ ثبت‌شده در تاریخچه همیشه با اقلام و تخفیف همان
     // لحظه می‌خواند، حتی اگر فراخوان یادش رفته باشد recalc را صدا بزند.
-    const stamped: Invoice = recalc({ ...inv, createdAt: finalizedAt });
+    const stamped: Invoice = recalc({
+      ...inv,
+      createdAt: finalizedAt,
+      documentTitle: undefined,
+    });
+    // لاگ تولید باید قبل از کسر موجودی باشد تا «موجودی ازپیش‌تولیدشده» درست تشخیص داده شود.
+    logProductionSales(stamped);
+    // کسر موجودی در یک نوشتن اتمی — تا تعداد در «محصولات» و «انبار» یکی بماند
+    // و اگر یک کالا چند ردیف داشته باشد، موجودی دوبار از روی دادهٔ کهنه کم نشود.
+    if (inventoryTrackingEnabled()) {
+      reconcileStockForInvoiceEdit([], stamped.items);
+    }
     write(HISTORY_KEY, [stamped, ...hist]);
     // Remove archived invoice from the open board (and ensure at least one tab remains)
     const b = readBoard();
@@ -1070,11 +1250,12 @@ export const invoice = {
     } else {
       writeBoard({ open: filtered, activeId: filtered[0].id });
     }
+    return stamped;
   },
   updateHistory: (updated: Invoice) => {
     const hist = read<Invoice[]>(HISTORY_KEY, []);
     const prev = hist.find((inv) => inv.id === updated.id);
-    if (prev) reconcileStockForInvoiceEdit(prev.items, updated.items);
+    if (prev && inventoryTrackingEnabled()) reconcileStockForInvoiceEdit(prev.items, updated.items);
     // مثل archive: مبالغ همیشه از روی اقلام و تخفیفِ ویرایش‌شده بازمحاسبه می‌شوند
     const fixed = recalc(updated);
     write(
@@ -1091,7 +1272,7 @@ export const invoice = {
   deleteFromHistory: (id: string, opts?: { restock?: boolean }) => {
     const hist = read<Invoice[]>(HISTORY_KEY, []);
     const target = hist.find((inv) => inv.id === id);
-    if (opts?.restock && target) {
+    if (opts?.restock && target && inventoryTrackingEnabled()) {
       reconcileStockForInvoiceEdit(target.items, []);
     }
     write(
@@ -1139,7 +1320,8 @@ export const purchases = {
         const newProduct: Product = {
           id: cryptoId(),
           name: item.name.trim() || "کالای بدون نام",
-          price: item.sellPrice && item.sellPrice > 0 ? item.sellPrice : Math.round(item.buyPrice * 1.3),
+          price:
+            item.sellPrice && item.sellPrice > 0 ? item.sellPrice : Math.round(item.buyPrice * 1.3),
           category,
           code: "",
           stock: item.quantity,
@@ -1281,7 +1463,8 @@ export function expensesTotal(list: Expense[]): number {
 /** جمع هزینه‌ها به تفکیک دسته، مرتب‌شده از بیشترین به کمترین */
 export function expensesByCategory(list: Expense[]): { category: string; total: number }[] {
   const map = new Map<string, number>();
-  for (const e of list) map.set(e.category || "متفرقه", (map.get(e.category || "متفرقه") || 0) + (e.amount || 0));
+  for (const e of list)
+    map.set(e.category || "متفرقه", (map.get(e.category || "متفرقه") || 0) + (e.amount || 0));
   return [...map.entries()]
     .map(([category, total]) => ({ category, total }))
     .sort((a, b) => b.total - a.total);
@@ -1299,12 +1482,18 @@ export const expenses = {
   },
   update: (updated: Expense) => {
     const list = read<Expense[]>(EXPENSES_KEY, []);
-    write(EXPENSES_KEY, list.map((e) => (e.id === updated.id ? updated : e)));
+    write(
+      EXPENSES_KEY,
+      list.map((e) => (e.id === updated.id ? updated : e)),
+    );
     syncExpenseAccountTx(updated);
   },
   remove: (id: string) => {
     const list = read<Expense[]>(EXPENSES_KEY, []);
-    write(EXPENSES_KEY, list.filter((e) => e.id !== id));
+    write(
+      EXPENSES_KEY,
+      list.filter((e) => e.id !== id),
+    );
     removeExpenseAccountTx(id);
   },
 };
@@ -1337,6 +1526,105 @@ function removeExpenseAccountTx(expenseId: string) {
   const next = txs.filter((t) => t.expenseId !== expenseId);
   if (next.length !== txs.length) write(ACCOUNT_TXS_KEY, next);
 }
+
+// ─── Manual ledger (فروش/سود/یادداشت روزانه بدون فاکتور) ─────────────────────
+
+export type ManualLedgerKind = "sales" | "profit" | "note";
+
+export const MANUAL_LEDGER_LABEL: Record<ManualLedgerKind, string> = {
+  sales: "فروش دستی",
+  profit: "سود دستی",
+  note: "یادداشت",
+};
+
+/**
+ * ثبت دستی فروش، سود یا یادداشت روز — برای روزهایی که فاکتور صادر نمی‌شود
+ * یا کاربر می‌خواهد مبلغ جداگانه‌ای کنار فاکتورها در گزارش ماهانه ببیند.
+ */
+export type ManualLedgerEntry = {
+  id: string;
+  kind: ManualLedgerKind;
+  /** مبلغ به تومان؛ برای یادداشت متنی می‌تواند صفر باشد */
+  amount: number;
+  /** عنوان کوتاه، مثلاً «فروش بازار» یا «سود نقدی» */
+  title: string;
+  note?: string;
+  /** زمان این ثبت (معمولاً همان روز شمسی انتخاب‌شده) */
+  at: number;
+  source?: "manual" | "assistant";
+  createdAt: number;
+};
+
+export function emptyManualLedger(kind: ManualLedgerKind = "sales"): ManualLedgerEntry {
+  return {
+    id: cryptoId(),
+    kind,
+    amount: 0,
+    title: "",
+    at: Date.now(),
+    source: "manual",
+    createdAt: Date.now(),
+  };
+}
+
+export function manualLedgerInRange(
+  list: ManualLedgerEntry[],
+  from: number,
+  to: number,
+): ManualLedgerEntry[] {
+  return list.filter((e) => e.at >= from && e.at <= to);
+}
+
+export function manualLedgerTotals(list: ManualLedgerEntry[]): {
+  sales: number;
+  profit: number;
+  notes: number;
+  count: number;
+} {
+  let sales = 0;
+  let profit = 0;
+  let notes = 0;
+  for (const e of list) {
+    const n = e.amount || 0;
+    if (e.kind === "sales") sales += n;
+    else if (e.kind === "profit") profit += n;
+    else notes += n;
+  }
+  return { sales, profit, notes, count: list.length };
+}
+
+export const manualLedger = {
+  useAll: () => useStore<ManualLedgerEntry[]>(MANUAL_LEDGER_KEY, []),
+  getAll: () => read<ManualLedgerEntry[]>(MANUAL_LEDGER_KEY, []),
+  save: (list: ManualLedgerEntry[]) => write(MANUAL_LEDGER_KEY, list),
+  add: (e: ManualLedgerEntry) => {
+    const list = read<ManualLedgerEntry[]>(MANUAL_LEDGER_KEY, []);
+    const created: ManualLedgerEntry = {
+      ...e,
+      id: e.id || cryptoId(),
+      createdAt: e.createdAt || Date.now(),
+      title: (e.title || "").trim() || MANUAL_LEDGER_LABEL[e.kind],
+      amount: Math.max(0, Math.round(e.amount || 0)),
+    };
+    write(MANUAL_LEDGER_KEY, [created, ...list]);
+    return created;
+  },
+  update: (updated: ManualLedgerEntry) => {
+    const list = read<ManualLedgerEntry[]>(MANUAL_LEDGER_KEY, []);
+    write(
+      MANUAL_LEDGER_KEY,
+      list.map((e) =>
+        e.id === updated.id ? { ...updated, title: (updated.title || "").trim() } : e,
+      ),
+    );
+  },
+  remove: (id: string) => {
+    write(
+      MANUAL_LEDGER_KEY,
+      read<ManualLedgerEntry[]>(MANUAL_LEDGER_KEY, []).filter((e) => e.id !== id),
+    );
+  },
+};
 
 // ─── Reminders (یادآوری‌ها — پیگیری وظایف و مشتریان) ─────────────────────────
 
@@ -1373,14 +1661,14 @@ export function reminderStatus(r: Reminder): ReminderStatus {
 
 /** لیست یادآوری‌های فعال (انجام‌نشده)، مرتب‌شده بر اساس فوریت سررسید */
 export function activeReminders(list: Reminder[]): Reminder[] {
-  return list
-    .filter((r) => !r.done)
-    .sort((a, b) => a.dueAt - b.dueAt);
+  return list.filter((r) => !r.done).sort((a, b) => a.dueAt - b.dueAt);
 }
 
 /** تعداد یادآوری‌های امروز یا عقب‌افتاده — برای نشان (badge) در نوار پایین */
 export function dueReminderCount(list: Reminder[]): number {
-  return list.filter((r) => !r.done && (reminderStatus(r) === "overdue" || reminderStatus(r) === "due-today")).length;
+  return list.filter(
+    (r) => !r.done && (reminderStatus(r) === "overdue" || reminderStatus(r) === "due-today"),
+  ).length;
 }
 
 export const reminders = {
@@ -1396,12 +1684,18 @@ export const reminders = {
 
   update: (updated: Reminder) => {
     const list = read<Reminder[]>(REMINDERS_KEY, []);
-    write(REMINDERS_KEY, list.map((r) => (r.id === updated.id ? updated : r)));
+    write(
+      REMINDERS_KEY,
+      list.map((r) => (r.id === updated.id ? updated : r)),
+    );
   },
 
   remove: (id: string) => {
     const list = read<Reminder[]>(REMINDERS_KEY, []);
-    write(REMINDERS_KEY, list.filter((r) => r.id !== id));
+    write(
+      REMINDERS_KEY,
+      list.filter((r) => r.id !== id),
+    );
   },
 
   /** انجام‌شده علامت بزن؛ اگر تکرارشونده باشد، یادآوری بعدی خودکار ساخته می‌شود */
@@ -1430,7 +1724,10 @@ export const reminders = {
   /** برگرداندن یک یادآوری انجام‌شده به حالت فعال */
   markUndone: (id: string) => {
     const list = read<Reminder[]>(REMINDERS_KEY, []);
-    write(REMINDERS_KEY, list.map((r) => (r.id === id ? { ...r, done: false, doneAt: undefined } : r)));
+    write(
+      REMINDERS_KEY,
+      list.map((r) => (r.id === id ? { ...r, done: false, doneAt: undefined } : r)),
+    );
   },
 };
 
@@ -1440,8 +1737,19 @@ export type Account = {
   id: string;
   /** نام حساب/کارت، مثلاً «کارت ملی بانک» یا «صندوق فروشگاه» */
   name: string;
-  /** شماره کارت (اختیاری) — فقط برای مرجع؛ در نمایش، پوشیده می‌شود */
+  /** شماره کارت (اختیاری) — ۱۶ رقم */
   cardNumber?: string;
+  /** شماره شبا (اختیاری) — IR + ۲۴ رقم */
+  iban?: string;
+  /** نام صاحب حساب — روی کارت نمایش داده می‌شود و برای ارسال به مشتری استفاده می‌شود */
+  holderName?: string;
+  /** نام بانک — اگر خالی باشد از روی شماره کارت تشخیص داده می‌شود */
+  bankName?: string;
+  /**
+   * رنگ کارت انتخاب‌شده توسط کاربر.
+   * شناسه پالت (mint, sky, …) یا کد هگز مثل `#22D3EE`.
+   */
+  cardColor?: string;
   /** موجودی اولیه هنگام تعریف حساب */
   openingBalance: number;
   createdAt: number;
@@ -1463,7 +1771,10 @@ export type AccountTx = {
 export function accountBalance(account: Account, txs: AccountTx[]): number {
   return txs
     .filter((t) => t.accountId === account.id)
-    .reduce((sum, t) => sum + (t.type === "deposit" ? t.amount : -t.amount), account.openingBalance);
+    .reduce(
+      (sum, t) => sum + (t.type === "deposit" ? t.amount : -t.amount),
+      account.openingBalance,
+    );
 }
 
 /** نمایش پوشیده‌ی شماره کارت، مثلاً «•••• •••• •••• ۱۲۳۴» */
@@ -1486,13 +1797,22 @@ export const accounts = {
 
   update: (updated: Account) => {
     const list = read<Account[]>(ACCOUNTS_KEY, []);
-    write(ACCOUNTS_KEY, list.map((a) => (a.id === updated.id ? updated : a)));
+    write(
+      ACCOUNTS_KEY,
+      list.map((a) => (a.id === updated.id ? updated : a)),
+    );
   },
 
   /** حذف حساب همراه با تمام تراکنش‌های مربوط به آن */
   remove: (id: string) => {
-    write(ACCOUNTS_KEY, read<Account[]>(ACCOUNTS_KEY, []).filter((a) => a.id !== id));
-    write(ACCOUNT_TXS_KEY, read<AccountTx[]>(ACCOUNT_TXS_KEY, []).filter((t) => t.accountId !== id));
+    write(
+      ACCOUNTS_KEY,
+      read<Account[]>(ACCOUNTS_KEY, []).filter((a) => a.id !== id),
+    );
+    write(
+      ACCOUNT_TXS_KEY,
+      read<AccountTx[]>(ACCOUNT_TXS_KEY, []).filter((t) => t.accountId !== id),
+    );
   },
 };
 
@@ -1508,11 +1828,80 @@ export const accountTxs = {
 
   update: (updated: AccountTx) => {
     const list = read<AccountTx[]>(ACCOUNT_TXS_KEY, []);
-    write(ACCOUNT_TXS_KEY, list.map((t) => (t.id === updated.id ? updated : t)));
+    write(
+      ACCOUNT_TXS_KEY,
+      list.map((t) => (t.id === updated.id ? updated : t)),
+    );
   },
 
   remove: (id: string) => {
-    write(ACCOUNT_TXS_KEY, read<AccountTx[]>(ACCOUNT_TXS_KEY, []).filter((t) => t.id !== id));
+    write(
+      ACCOUNT_TXS_KEY,
+      read<AccountTx[]>(ACCOUNT_TXS_KEY, []).filter((t) => t.id !== id),
+    );
+  },
+};
+
+function logProductionSales(inv: Invoice) {
+  const catalog = read<Product[]>(PRODUCTS_KEY, []);
+  const used = ingredientsUsedOnSale(inv.items, catalog);
+  if (used.length === 0) return;
+  const events: ProductionEvent[] = used.map((u) => ({
+    id: cryptoId(),
+    createdAt: inv.createdAt || Date.now(),
+    kind: "sale",
+    outputProductId: u.product.id,
+    outputName: u.product.name,
+    outputQty: u.qty,
+    outputUnit: u.product.unit,
+    invoiceId: inv.id,
+    ingredients: u.ingredients,
+  }));
+  write(PRODUCTION_KEY, [...events, ...read<ProductionEvent[]>(PRODUCTION_KEY, [])]);
+}
+
+export const production = {
+  useAll: () => useStore<ProductionEvent[]>(PRODUCTION_KEY, []),
+  getAll: () => read<ProductionEvent[]>(PRODUCTION_KEY, []),
+  save: (list: ProductionEvent[]) => write(PRODUCTION_KEY, list),
+
+  /**
+   * تولید دسته‌ای: مواد فرمول از انبار کم و موجودی محصول نهایی زیاد می‌شود.
+   */
+  produce: (productId: string, qty: number, note?: string): ProductionEvent | null => {
+    if (qty <= 0) return null;
+    const catalog = read<Product[]>(PRODUCTS_KEY, []);
+    const product = catalog.find((p) => p.id === productId);
+    if (!product) return null;
+    const ingredients = expandRecipeForQty(product, qty, catalog);
+    if (ingredients.length === 0) return null;
+    const next = catalog.map((p) => {
+      if (p.id === productId) return { ...p, stock: (p.stock || 0) + qty };
+      const used = ingredients.find((u) => u.productId === p.id);
+      if (!used) return p;
+      return { ...p, stock: Math.max(0, (p.stock || 0) - used.quantity) };
+    });
+    products.save(next);
+    const event: ProductionEvent = {
+      id: cryptoId(),
+      createdAt: Date.now(),
+      kind: "produce",
+      outputProductId: productId,
+      outputName: product.name,
+      outputQty: qty,
+      outputUnit: product.unit,
+      ingredients,
+      note,
+    };
+    write(PRODUCTION_KEY, [event, ...read<ProductionEvent[]>(PRODUCTION_KEY, [])]);
+    return event;
+  },
+
+  remove: (id: string) => {
+    write(
+      PRODUCTION_KEY,
+      read<ProductionEvent[]>(PRODUCTION_KEY, []).filter((e) => e.id !== id),
+    );
   },
 };
 
@@ -1565,11 +1954,16 @@ export const customers = {
     const list = read<Customer[]>(CUSTOMERS_KEY, []);
     write(
       CUSTOMERS_KEY,
-      list.map((c) =>
-        c.id === customerId
-          ? { ...c, txs: [{ ...tx, id: cryptoId(), at: tx.at ?? Date.now() }, ...c.txs] }
-          : c,
-      ),
+      list.map((c) => {
+        if (c.id !== customerId) return c;
+        const updated: Customer = {
+          ...c,
+          txs: [{ ...tx, id: cryptoId(), at: tx.at ?? Date.now() }, ...c.txs],
+        };
+        // با تسویه کامل بدهی، موعد تسویه دیگر معنا ندارد
+        if (customerBalance(updated) <= 0) updated.settlementDate = undefined;
+        return updated;
+      }),
     );
   },
 
@@ -1615,7 +2009,11 @@ export const customers = {
    * ثبت خودکار بدهی برای فاکتور نسیه. مشتری موجود (بر اساس تلفن یا نام) پیدا
    * می‌شود و در غیر این صورت ساخته می‌شود.
    */
-  recordInvoiceDebt: (info: CustomerInfo, inv: Invoice, opts?: { amount?: number; note?: string }) => {
+  recordInvoiceDebt: (
+    info: CustomerInfo,
+    inv: Invoice,
+    opts?: { amount?: number; note?: string },
+  ) => {
     const name = [info.firstName, info.lastName].filter(Boolean).join(" ").trim();
     if (!name && !info.phone?.trim()) return;
     const debtAmount = Math.max(0, Math.round(opts?.amount ?? inv.total));
@@ -1708,7 +2106,9 @@ function todayStartTs(): number {
   const now = new Date();
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Tehran",
-    year: "numeric", month: "2-digit", day: "2-digit",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
   }).format(now);
   return new Date(parts + "T00:00:00+03:30").getTime();
 }
@@ -1780,7 +2180,12 @@ export const students = {
   getAll: () => read<Student[]>(STUDENTS_KEY, []),
   save: (list: Student[]) => write(STUDENTS_KEY, list),
 
-  add: (s: Omit<Student, "id" | "createdAt" | "payments" | "nextDueAt" | "active"> & { nextDueAt?: number; active?: boolean }): Student => {
+  add: (
+    s: Omit<Student, "id" | "createdAt" | "payments" | "nextDueAt" | "active"> & {
+      nextDueAt?: number;
+      active?: boolean;
+    },
+  ): Student => {
     const nextDueAt = s.nextDueAt ?? s.startDate + s.periodDays * 86_400_000;
     const created: Student = {
       ...s,
@@ -1796,11 +2201,17 @@ export const students = {
 
   update: (updated: Student) => {
     const list = read<Student[]>(STUDENTS_KEY, []);
-    write(STUDENTS_KEY, list.map((s) => (s.id === updated.id ? updated : s)));
+    write(
+      STUDENTS_KEY,
+      list.map((s) => (s.id === updated.id ? updated : s)),
+    );
   },
 
   remove: (id: string) => {
-    write(STUDENTS_KEY, read<Student[]>(STUDENTS_KEY, []).filter((s) => s.id !== id));
+    write(
+      STUDENTS_KEY,
+      read<Student[]>(STUDENTS_KEY, []).filter((s) => s.id !== id),
+    );
   },
 
   /** ثبت پرداخت و پیش‌بردن سررسید بعدی */
@@ -1828,13 +2239,22 @@ export const students = {
   },
 
   /** پرداخت یک قسط مشخص */
-  payInstallment: (studentId: string, installmentId: string, opts?: { amount?: number; note?: string }) => {
+  payInstallment: (
+    studentId: string,
+    installmentId: string,
+    opts?: { amount?: number; note?: string },
+  ) => {
     const list = read<Student[]>(STUDENTS_KEY, []);
     const next = list.map((s) => {
       if (s.id !== studentId) return s;
       const installments = (s.installments ?? []).map((i) =>
         i.id === installmentId && !i.paidAt
-          ? { ...i, paidAt: Date.now(), paidAmount: opts?.amount ?? i.amount, note: opts?.note ?? i.note }
+          ? {
+              ...i,
+              paidAt: Date.now(),
+              paidAmount: opts?.amount ?? i.amount,
+              note: opts?.note ?? i.note,
+            }
           : i,
       );
       const target = installments.find((i) => i.id === installmentId);
@@ -1928,7 +2348,9 @@ export function addProductToInvoice(inv: Invoice, p: Product): Invoice {
         quantity: 1,
         buyPrice: p.buyPrice,
         unit: p.unit,
-        discountPercent: hasDiscount ? Math.max(0, Math.min(100, Number(p.discountPercent) || 0)) : undefined,
+        discountPercent: hasDiscount
+          ? Math.max(0, Math.min(100, Number(p.discountPercent) || 0))
+          : undefined,
         originalPrice: hasDiscount ? p.price : undefined,
       },
     ];
@@ -1941,17 +2363,29 @@ export function addProductToInvoice(inv: Invoice, p: Product): Invoice {
  * تابع موجود `addProductToInvoice` دست‌نخورده می‌ماند؛ این نسخه مقدار دلخواه را
  * می‌گیرد: برای محصول وزنی مقدار را جمع می‌کند و برای محصول عددی هم همین‌طور.
  */
-export function addProductToInvoiceQty(inv: Invoice, p: Product, quantity: number): Invoice {
+export function addProductToInvoiceQty(
+  inv: Invoice,
+  p: Product,
+  quantity: number,
+  opts?: { unitPrice?: number },
+): Invoice {
   const qty = quantity > 0 ? quantity : 1;
-  const existing = inv.items.find((i) => i.productId === p.id);
+  const customPrice = opts?.unitPrice != null && opts.unitPrice > 0 ? opts.unitPrice : undefined;
+  const existing = inv.items.find(
+    (i) => i.productId === p.id && (customPrice == null || i.price === customPrice),
+  );
   let items;
   if (existing) {
     items = inv.items.map((i) =>
-      i.productId === p.id ? applyAutoWholesale({ ...i, quantity: i.quantity + qty }, p) : i,
+      i.productId === existing.productId && i.price === existing.price
+        ? customPrice != null
+          ? { ...i, quantity: i.quantity + qty, price: customPrice }
+          : applyAutoWholesale({ ...i, quantity: i.quantity + qty }, p)
+        : i,
     );
   } else {
-    const effectivePrice = applyProductDiscount(p);
-    const hasDiscount = effectivePrice < p.price;
+    const effectivePrice = customPrice ?? applyProductDiscount(p);
+    const hasDiscount = customPrice == null && effectivePrice < p.price;
     items = [
       ...inv.items,
       {
@@ -1961,13 +2395,49 @@ export function addProductToInvoiceQty(inv: Invoice, p: Product, quantity: numbe
         quantity: qty,
         buyPrice: p.buyPrice,
         unit: p.unit,
-        discountPercent: hasDiscount ? Math.max(0, Math.min(100, Number(p.discountPercent) || 0)) : undefined,
+        discountPercent: hasDiscount
+          ? Math.max(0, Math.min(100, Number(p.discountPercent) || 0))
+          : undefined,
         originalPrice: hasDiscount ? p.price : undefined,
       },
     ];
-    // If starting quantity already meets wholesale threshold, snap to wholesale
-    items = items.map((i) => (i.productId === p.id ? applyAutoWholesale(i, p) : i));
+    if (customPrice == null) {
+      items = items.map((i) => (i.productId === p.id ? applyAutoWholesale(i, p) : i));
+    }
   }
+  return recalc({ ...inv, items });
+}
+
+/** ردیف فاکتور آزاد — بدون وابستگی به فهرست محصولات و موجودی انبار */
+export function isManualInvoiceItem(item: InvoiceItem): boolean {
+  return item.productId.startsWith("manual-");
+}
+
+export function addCustomInvoiceLine(
+  inv: Invoice,
+  line: { name: string; price: number; quantity: number; unit?: string },
+): Invoice {
+  const qty = line.quantity > 0 ? line.quantity : 1;
+  const name = line.name.trim();
+  if (!name) return inv;
+  const unit = line.unit || COUNT_UNIT;
+  const price = Math.max(0, Math.round(line.price || 0));
+  const existing = inv.items.find(
+    (i) =>
+      isManualInvoiceItem(i) && i.name === name && i.price === price && (i.unit || COUNT_UNIT) === unit,
+  );
+  const items = existing
+    ? inv.items.map((i) => (i === existing ? { ...i, quantity: i.quantity + qty } : i))
+    : [
+        ...inv.items,
+        {
+          productId: `manual-${cryptoId()}`,
+          name,
+          price,
+          quantity: qty,
+          unit,
+        },
+      ];
   return recalc({ ...inv, items });
 }
 
@@ -1978,7 +2448,7 @@ export function addProductToInvoiceQty(inv: Invoice, p: Product, quantity: numbe
 export function applyProductDiscount(p: Product): number {
   const d = Math.max(0, Math.min(100, Number(p.discountPercent) || 0));
   if (!d) return p.price;
-  return Math.round(p.price * (100 - d) / 100);
+  return Math.round((p.price * (100 - d)) / 100);
 }
 
 /**
@@ -2020,17 +2490,20 @@ export function formatNumber(n: number | string): string {
 }
 
 // ─── واحد نمایش مبالغ (تومان/ریال) ──────────────────────────────────────────
-// همه‌ی مبالغ همیشه «به تومان» ذخیره می‌شوند؛ این تنظیم فقط نمایش را تغییر می‌دهد.
-// ponytail: display-only conversion — ورودی‌ها همچنان به تومان هستند؛ اگر روزی
-// ورودِ ریالی لازم شد، باید یک fromDisplayAmount در تمام فرم‌های مبلغ اضافه شود.
+// همه‌ی مبالغ همیشه «به تومان» ذخیره می‌شوند؛ این تنظیم نمایش و ورودی را تغییر می‌دهد.
+// ورود در واحد نمایش (ریال یا تومان) با fromDisplayAmount به تومان تبدیل می‌شود.
 
 export type CurrencyUnit = "toman" | "rial";
 
 let cachedCurrencyUnit: CurrencyUnit | null = null;
 if (typeof window !== "undefined") {
   // با هر تغییر تنظیمات (یا تعویض کاربر) کش واحد نمایش باطل می‌شود
-  window.addEventListener("store-change", () => { cachedCurrencyUnit = null; });
-  window.addEventListener("storage", () => { cachedCurrencyUnit = null; });
+  window.addEventListener("store-change", () => {
+    cachedCurrencyUnit = null;
+  });
+  window.addEventListener("storage", () => {
+    cachedCurrencyUnit = null;
+  });
 }
 
 export function getCurrencyUnit(): CurrencyUnit {
@@ -2055,26 +2528,57 @@ export function formatToman(n: number): string {
   return formatAmount(n) + " " + currencyLabel();
 }
 
+/**
+ * مبلغ ذخیره‌شده (تومان) → عددی که کاربر در واحد نمایش می‌بیند/وارد می‌کند.
+ * ریال = تومان × ۱۰. ورودی نامعتبر → ۰.
+ */
+export function toDisplayAmount(toman: number, unit: CurrencyUnit = getCurrencyUnit()): number {
+  const n = Number(toman);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  return unit === "rial" ? Math.round(n * 10) : Math.round(n);
+}
+
+/**
+ * عدد تایپ‌شده در واحد نمایش → تومان برای ذخیره.
+ * ریال ÷ ۱۰ (گرد به نزدیک‌ترین تومان). ورودی نامعتبر → ۰.
+ */
+export function fromDisplayAmount(display: number, unit: CurrencyUnit = getCurrencyUnit()): number {
+  const n = Number(display);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  return unit === "rial" ? Math.round(n / 10) : Math.round(n);
+}
+
+/** پارس ورودی مبلغ در واحد نمایش فعلی، خروجی همیشه تومان ذخیره‌ای است */
+export function parseDisplayAmountInput(s: string, unit: CurrencyUnit = getCurrencyUnit()): number {
+  return fromDisplayAmount(parseNumberInput(s), unit);
+}
+
 // ─── Jalali (Persian) date helpers ─────────────────────────────────────────
 // Deterministic Gregorian↔Jalali conversion (jalaali-js algorithm by Behrang Noruzi Niya)
 // Independent of the host ICU calendar so results are identical across browsers/OSes and
 // always match the official Iranian Solar Hijri calendar.
 
-function div(a: number, b: number): number { return ~~(a / b); }
+function div(a: number, b: number): number {
+  return ~~(a / b);
+}
 
 /** Convert Gregorian (gy, gm, gd) → Julian Day Number */
 function g2d(gy: number, gm: number, gd: number): number {
-  let d = div((gy + div(gm - 8, 6) + 100100) * 1461, 4)
-    + div(153 * ((gm + 9) % 12) + 2, 5)
-    + gd - 34840408;
+  let d =
+    div((gy + div(gm - 8, 6) + 100100) * 1461, 4) +
+    div(153 * ((gm + 9) % 12) + 2, 5) +
+    gd -
+    34840408;
   d = d - div(div(gy + 100100 + div(gm - 8, 6), 100) * 3, 4) + 752;
   return d;
 }
 
 /** Is a given Jalali year a leap year (Khayyam-Borkowski algorithm)? */
 function jalCal(jy: number): { leap: number; gy: number; march: number } {
-  const breaks = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210,
-    1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+  const breaks = [
+    -61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394,
+    2456, 3178,
+  ];
   const bl = breaks.length;
   const gy = jy + 621;
   let leapJ = -14;
@@ -2128,19 +2632,30 @@ function d2j(jdn: number): { jy: number; jm: number; jd: number } {
 function d2g(jdn: number): { gy: number; gm: number; gd: number } {
   let j = 4 * jdn + 139361631;
   j = j + div(div(4 * jdn + 183187720, 146097) * 3, 4) * 4 - 3908;
-  const i = div((j % 1461), 4) * 5 + 308;
+  const i = div(j % 1461, 4) * 5 + 308;
   const gd = div(i % 153, 5) + 1;
-  const gm = ((div(i, 153)) % 12) + 1;
+  const gm = (div(i, 153) % 12) + 1;
   const gy = div(j, 1461) - 100100 + div(8 - gm, 6);
   return { gy, gm, gd };
 }
 
 /** Extract Gregorian y/m/d/h/m in Asia/Tehran regardless of host timezone. */
-function tehranParts(d: Date): { y: number; m: number; day: number; h: number; min: number; dow: number } {
+function tehranParts(d: Date): {
+  y: number;
+  m: number;
+  day: number;
+  h: number;
+  min: number;
+  dow: number;
+} {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Tehran",
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
     weekday: "short",
   }).formatToParts(d);
   const map: Record<string, string> = {};
@@ -2162,20 +2677,41 @@ const FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
 function toFa(s: string | number): string {
   return String(s).replace(/[0-9]/g, (d) => FA_DIGITS[+d]);
 }
-function pad2(n: number): string { return n < 10 ? "0" + n : String(n); }
+function pad2(n: number): string {
+  return n < 10 ? "0" + n : String(n);
+}
 
-export const JMONTHS_LONG = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
-  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
+export const JMONTHS_LONG = [
+  "فروردین",
+  "اردیبهشت",
+  "خرداد",
+  "تیر",
+  "مرداد",
+  "شهریور",
+  "مهر",
+  "آبان",
+  "آذر",
+  "دی",
+  "بهمن",
+  "اسفند",
+];
 const JMONTHS_SHORT = JMONTHS_LONG; // Persian months don't have a distinct short form
 const WEEKDAYS_FA = ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه"];
 
-export function toJalali(ts: number | string | Date): { jy: number; jm: number; jd: number; h: number; min: number; dow: number } | null {
-  const d = new Date(ts);
-  if (isNaN(d.getTime())) return null;
-  const g = tehranParts(d);
-  const jdn = g2d(g.y, g.m, g.day);
-  const j = d2j(jdn);
-  return { jy: j.jy, jm: j.jm, jd: j.jd, h: g.h, min: g.min, dow: g.dow };
+export function toJalali(
+  ts: number | string | Date,
+): { jy: number; jm: number; jd: number; h: number; min: number; dow: number } | null {
+  try {
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return null;
+    const g = tehranParts(d);
+    if (!Number.isFinite(g.y) || !Number.isFinite(g.m) || !Number.isFinite(g.day)) return null;
+    const jdn = g2d(g.y, g.m, g.day);
+    const j = d2j(jdn);
+    return { jy: j.jy, jm: j.jm, jd: j.jd, h: g.h, min: g.min, dow: g.dow };
+  } catch {
+    return null;
+  }
 }
 
 export function formatJalaliDate(ts: number | string | Date): string {
@@ -2202,30 +2738,47 @@ export function formatJalaliShort(ts: number | string | Date): string {
 // Jalali → Julian Day Number (inverse of d2j)
 function j2d(jy: number, jm: number, jd: number): number {
   const r = jalCal(jy);
-  return g2d(r.gy, 3, r.march)
-    + (jm - 1) * 31
-    - div(jm, 7) * (jm - 7)
-    + jd - 1;
+  return g2d(r.gy, 3, r.march) + (jm - 1) * 31 - div(jm, 7) * (jm - 7) + jd - 1;
 }
 
 /** تعداد روزهای یک ماه شمسی (برای ساخت لیست انتخابی روز در فرم‌ها) */
 export function jalaliMonthLength(jy: number, jm: number): number {
-  const nextJy = jm === 12 ? jy + 1 : jy;
-  const nextJm = jm === 12 ? 1 : jm + 1;
-  return j2d(nextJy, nextJm, 1) - j2d(jy, jm, 1);
+  if (!Number.isFinite(jy) || !Number.isFinite(jm) || jm < 1 || jm > 12) {
+    return 30;
+  }
+  try {
+    const nextJy = jm === 12 ? jy + 1 : jy;
+    const nextJm = jm === 12 ? 1 : jm + 1;
+    const len = j2d(nextJy, nextJm, 1) - j2d(jy, jm, 1);
+    return len > 0 && len <= 31 ? len : jm <= 6 ? 31 : jm <= 11 ? 30 : 29;
+  } catch {
+    return jm <= 6 ? 31 : jm <= 11 ? 30 : 29;
+  }
 }
 
 /** Convert a Jalali date (interpreted in Asia/Tehran) to a UTC timestamp (ms). */
-export function jalaliToTimestamp(
-  jy: number, jm: number, jd: number, h = 0, min = 0,
-): number {
-  const g = d2g(j2d(jy, jm, jd));
-  // Guess as if the wall-clock were UTC, then correct by Tehran's offset.
-  const guess = Date.UTC(g.gy, g.gm - 1, g.gd, h, min, 0);
-  const t = tehranParts(new Date(guess));
-  const asUTCFromTehran = Date.UTC(t.y, t.m - 1, t.day, t.h, t.min, 0);
-  const offset = asUTCFromTehran - guess; // Tehran ahead of UTC in ms
-  return guess - offset;
+export function jalaliToTimestamp(jy: number, jm: number, jd: number, h = 0, min = 0): number {
+  try {
+    if (!Number.isFinite(jy) || !Number.isFinite(jm) || !Number.isFinite(jd)) return NaN;
+    const g = d2g(j2d(jy, jm, jd));
+    // Guess as if the wall-clock were UTC, then correct by Tehran's offset.
+    const guess = Date.UTC(g.gy, g.gm - 1, g.gd, h, min, 0);
+    const t = tehranParts(new Date(guess));
+    const asUTCFromTehran = Date.UTC(t.y, t.m - 1, t.day, t.h, t.min, 0);
+    const offset = asUTCFromTehran - guess; // Tehran ahead of UTC in ms
+    return guess - offset;
+  } catch {
+    return NaN;
+  }
+}
+
+/** تاریخ میلادی ISO مثل 2026-09-25 — نباید به‌عنوان شمسی پارس شود */
+function looksLikeIsoDate(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/.exec(s.trim());
+  if (!m) return false;
+  const y = +m[1];
+  // سال میلادی رایج؛ سال شمسی ۱۳xx/۱۴xx با خط تیره را ISO نگیر
+  return y >= 1800 && y <= 2200;
 }
 
 /** Parse strings like `1403/05/12` (Persian/Arabic digits OK) into Jalali parts. */
@@ -2235,10 +2788,16 @@ export function parseJalaliInput(s: string): { jy: number; jm: number; jd: numbe
     .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
     .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
     .trim();
-  const m = en.match(/^(\d{3,4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})$/);
+  // ISO میلادی (YYYY-MM-DD) را شمسی نگیر — باعث کرش «Invalid Jalali year» می‌شد
+  if (looksLikeIsoDate(en)) return null;
+  const m = en.match(/^(\d{3,4})([.\-/])(\d{1,2})\2(\d{1,2})$/);
   if (!m) return null;
-  const jy = +m[1], jm = +m[2], jd = +m[3];
+  const jy = +m[1],
+    jm = +m[3],
+    jd = +m[4];
   if (jm < 1 || jm > 12 || jd < 1 || jd > 31) return null;
+  // سال شمسی این برنامه در بازه‌ی ۱۲۰۰–۱۷۰۰ است؛ ۲۰۲۶ میلادی را رد کن
+  if (jy < 1200 || jy > 1700) return null;
   return { jy, jm, jd };
 }
 
@@ -2252,7 +2811,8 @@ export function parseTimeInput(s: string): { h: number; min: number } | null {
     .trim();
   const withColon = en.match(/^(\d{1,2}):(\d{1,2})$/);
   if (withColon) {
-    const h = +withColon[1], min = +withColon[2];
+    const h = +withColon[1],
+      min = +withColon[2];
     if (h < 0 || h > 23 || min < 0 || min > 59) return null;
     return { h, min };
   }
@@ -2278,6 +2838,64 @@ export function toJalaliInputTime(ts: number | string | Date): string {
   const j = toJalali(ts);
   if (!j) return "";
   return `${pad2(j.h)}:${pad2(j.min)}`;
+}
+
+/** تاریخ میلادی YYYY-MM-DD به وقت تهران */
+export function isoDateFromTimestamp(ts: number | string | Date): string {
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tehran",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+/** تبدیل ورودی شمسی YYYY/MM/DD به ISO میلادی YYYY-MM-DD */
+export function jalaliInputToIsoDate(s: string): string {
+  const p = parseJalaliInput(s);
+  if (!p) return "";
+  const ts = jalaliToTimestamp(p.jy, p.jm, p.jd, 12, 0);
+  if (!Number.isFinite(ts)) return "";
+  return isoDateFromTimestamp(ts);
+}
+
+/** ISO میلادی یا شمسی → رشته‌ی ویرایش شمسی YYYY/MM/DD */
+export function toJalaliInputFromDue(due?: string): string {
+  if (!due) return "";
+  const trimmed = due.trim();
+  if (looksLikeIsoDate(trimmed)) return toJalaliInputDate(trimmed);
+  const parsed = parseJalaliInput(trimmed);
+  if (parsed) return `${parsed.jy}/${pad2(parsed.jm)}/${pad2(parsed.jd)}`;
+  return toJalaliInputDate(due);
+}
+
+/** نمایش تاریخ سررسید چک به شمسی، چه ISO باشد چه شمسی ذخیره‌شده */
+export function formatChequeDue(due?: string): string {
+  if (!due) return "";
+  const parsed = parseJalaliInput(due);
+  if (parsed) return `${toFa(parsed.jy)}/${toFa(pad2(parsed.jm))}/${toFa(pad2(parsed.jd))}`;
+  return formatJalaliDate(due);
+}
+
+/** نمایش رشته تاریخ شمسی YYYY/MM/DD (ارقام فارسی) — موعد تسویه مشتری و مشابه آن */
+export function formatJalaliYmd(date?: string): string {
+  return formatChequeDue(date);
+}
+
+/** timestamp سررسید چک برای یادآوری — ظهر به وقت تهران تا اختلاف روز پیش نیاید */
+export function chequeDueTimestamp(due?: string): number | null {
+  if (!due) return null;
+  const parsed = parseJalaliInput(due);
+  if (parsed) return jalaliToTimestamp(parsed.jy, parsed.jm, parsed.jd, 9, 0);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(due.trim());
+  if (iso) {
+    const d = new Date(`${iso[1]}-${iso[2]}-${iso[3]}T09:00:00+03:30`);
+    return isNaN(d.getTime()) ? null : d.getTime();
+  }
+  const t = Date.parse(due);
+  return Number.isFinite(t) ? t : null;
 }
 
 /**
@@ -2313,6 +2931,11 @@ export function stockStatus(p: Product): "ok" | "low" | "out" {
   const threshold = p.lowStockThreshold ?? 5;
   if (p.stock <= threshold) return "low";
   return "ok";
+}
+
+/** پیگیری موجودی انبار — پیش‌فرض روشن؛ فقط با خاموش‌کردن صریح در تنظیمات off می‌شود */
+export function inventoryTrackingEnabled(s?: AppSettings): boolean {
+  return (s ?? settings.get()).trackInventory !== false;
 }
 
 /** روزهای باقیمانده تا انقضا (منفی یعنی منقضی‌شده). اگر تاریخ انقضا ثبت نشده باشد null. */

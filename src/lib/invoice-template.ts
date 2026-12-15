@@ -13,9 +13,11 @@ import {
   formatJalaliDateTime,
   PAYMENT_LABEL,
   COUNT_UNIT,
+  formatChequeDue,
+  invoiceDocumentTitle,
   type Invoice,
 } from "@/lib/store";
-import { invoiceTotals, lineTotal } from "@/lib/invoice-math";
+import { invoiceTotals, lineTotal, invoiceCheques, chequeLineLabel } from "@/lib/invoice-math";
 import { printFitAssets, type PaperSize } from "@/lib/print";
 
 // ─── مدل داده ───────────────────────────────────────────────────────────────
@@ -63,14 +65,7 @@ export type TplBlock = {
   fields: TplField[];
 };
 
-export type TplColumnKey =
-  | "index"
-  | "name"
-  | "unit"
-  | "qty"
-  | "price"
-  | "discount"
-  | "total";
+export type TplColumnKey = "index" | "name" | "unit" | "qty" | "price" | "discount" | "total";
 
 export type TplColumn = { key: TplColumnKey; label: string; enabled: boolean };
 
@@ -130,12 +125,15 @@ export function tplId(): string {
 }
 
 /** فیلدهایی از قالب که کاربر خواسته هنگام ثبت فاکتور در برنامه پر شوند */
-export function checkoutFields(t?: Partial<InvoiceTemplate> | null): { id: string; label: string; blockTitle?: string }[] {
+export function checkoutFields(
+  t?: Partial<InvoiceTemplate> | null,
+): { id: string; label: string; blockTitle?: string }[] {
   if (!t?.enabled || !Array.isArray(t.blocks)) return [];
   const out: { id: string; label: string; blockTitle?: string }[] = [];
   for (const b of t.blocks) {
     for (const f of b.fields ?? []) {
-      if (f.askAtCheckout) out.push({ id: f.id, label: f.label || "بدون عنوان", blockTitle: b.title });
+      if (f.askAtCheckout)
+        out.push({ id: f.id, label: f.label || "بدون عنوان", blockTitle: b.title });
     }
   }
   return out;
@@ -336,7 +334,12 @@ export function itemUnitLabel(unit?: string): string {
   return (unit && unit.trim()) || COUNT_UNIT;
 }
 
-function cellValue(inv: Invoice, key: TplColumnKey, item: Invoice["items"][number], i: number): string {
+function cellValue(
+  inv: Invoice,
+  key: TplColumnKey,
+  item: Invoice["items"][number],
+  i: number,
+): string {
   switch (key) {
     case "index":
       return (i + 1).toLocaleString("fa-IR");
@@ -371,6 +374,7 @@ export function buildTemplatedInvoiceHTML(
   const accent = t.accent || "#1e3a8a";
   const cols = t.columns.filter((c) => c.enabled);
   const shopName = inv.shopName || "فروشگاه";
+  const docTitle = inv.documentTitle?.trim() || t.title || invoiceDocumentTitle(inv);
 
   const blocksHtml = t.blocks
     .filter((b) => b.fields.length > 0)
@@ -410,8 +414,14 @@ export function buildTemplatedInvoiceHTML(
       ? `<tr><td>مالیات${amounts.taxPercent ? ` (${formatNumber(amounts.taxPercent)}٪)` : ""}</td><td>${formatAmount(amounts.tax)} ${currencyLabel()}</td></tr>`
       : "",
     `<tr class="grand"><td>جمع کل</td><td>${formatAmount(amounts.total)} ${currencyLabel()}</td></tr>`,
-    amounts.paid ? `<tr><td>پرداخت نقدی</td><td>${formatAmount(amounts.paid)} ${currencyLabel()}</td></tr>` : "",
-    amounts.checkAmount
+    amounts.paid
+      ? `<tr><td>پرداخت نقدی</td><td>${formatAmount(amounts.paid)} ${currencyLabel()}</td></tr>`
+      : "",
+    ...invoiceCheques(inv).map(
+      (c, i) =>
+        `<tr><td>${esc(chequeLineLabel(c, i, formatChequeDue))}</td><td>${formatAmount(c.amount)} ${currencyLabel()}</td></tr>`,
+    ),
+    amounts.checkAmount && invoiceCheques(inv).length === 0
       ? `<tr><td>مبلغ چک${inv.checkNumber ? ` (${esc(inv.checkNumber)})` : ""}</td><td>${formatAmount(amounts.checkAmount)} ${currencyLabel()}</td></tr>`
       : "",
     amounts.remaining > 0
@@ -429,12 +439,11 @@ export function buildTemplatedInvoiceHTML(
 <html lang="fa" dir="rtl"><head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>${esc(t.title)} ${inv.id.toUpperCase()}</title>
+<title>${esc(docTitle)} ${inv.id.toUpperCase()}</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700&display=swap');
   ${fit.css}
   *{margin:0;padding:0;box-sizing:border-box}
-  body{font-family:'Vazirmatn',Tahoma,sans-serif;font-size:${fs}px;color:#111;direction:rtl;padding:${pad}px;background:#fff}
+  body{font-family:Vazirmatn,Tahoma,'Noto Naskh Arabic','Segoe UI',sans-serif;font-size:${fs}px;color:#111;direction:rtl;padding:${pad}px;background:#fff}
   .sheet{border:1.5px solid ${accent};border-radius:10px;overflow:hidden}
   .top{display:flex;align-items:center;gap:10px;padding:${compact ? 8 : 12}px ${compact ? 10 : 14}px;background:linear-gradient(90deg, ${accent}14, transparent)}
   .top .logo{width:${compact ? 44 : 58}px;height:${compact ? 44 : 58}px;object-fit:contain;border-radius:8px;background:#fff;flex-shrink:0}
@@ -478,7 +487,7 @@ export function buildTemplatedInvoiceHTML(
       <h1>${esc(shopName)}</h1>
       ${t.subtitle ? `<p>${esc(t.subtitle)}</p>` : ""}
     </div>
-    <div class="title">${esc(t.title)}</div>
+    <div class="title">${esc(docTitle)}</div>
   </div>
   ${blocksHtml}
   <div class="block"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>

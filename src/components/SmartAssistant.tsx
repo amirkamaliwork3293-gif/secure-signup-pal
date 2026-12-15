@@ -11,7 +11,8 @@
  * تداخل نکند. روی همان دو صفحه، دکمه‌ی شناور هم عمداً نمایش داده نمی‌شود.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { InvoiceMessageDialog } from "@/components/InvoiceMessageDialog";
 import {
@@ -38,6 +39,7 @@ import {
 } from "lucide-react";
 import {
   addProductToInvoiceQty,
+  addCustomInvoiceLine,
   customerBalance,
   customerFullName,
   customers as customersStore,
@@ -45,11 +47,14 @@ import {
   COUNT_UNIT,
   dueReminderCount,
   emptyExpense,
+  emptyManualLedger,
   expenses as expensesStore,
   formatJalaliDateTime,
   formatNumber,
   formatToman,
+  inventoryTrackingEnabled,
   invoice,
+  manualLedger as ledgerStore,
   products as productsStore,
   reminders as remindersStore,
   settings,
@@ -81,6 +86,8 @@ type ChoosePayload =
       settleAll: boolean;
       name: string;
       at?: number;
+      phone?: string;
+      settlementDate?: string;
     }
   | { type: "product-price"; options: ParsedCandidate[]; price: number; phrase: string }
   | { type: "invoice-item"; options: ParsedCandidate[]; item: ParsedItem }
@@ -282,12 +289,200 @@ function productUnitLabel(item: ParsedProductItem): string {
   return unit === COUNT_UNIT ? " عدد" : ` ${unit}`;
 }
 
+const FAB_SIZE = 56;
+const FAB_PAD = 10;
+const FAB_NAV = 84;
+const FAB_POS_KEY = "acc.assistantFabPos.v1";
+const FAB_HOLD_MS = 220;
+const FAB_DRAG_PX = 10;
+
+type FabPos = { left: number; top: number; custom: boolean };
+
+function clampFabPos(left: number, top: number): { left: number; top: number } {
+  const vw = typeof window === "undefined" ? 360 : window.innerWidth;
+  const vh = typeof window === "undefined" ? 640 : window.innerHeight;
+  const maxL = Math.max(FAB_PAD, vw - FAB_SIZE - FAB_PAD);
+  const maxT = Math.max(FAB_PAD, vh - FAB_SIZE - FAB_PAD);
+  return {
+    left: Math.min(maxL, Math.max(FAB_PAD, left)),
+    top: Math.min(maxT, Math.max(FAB_PAD, top)),
+  };
+}
+
+function defaultFabPos(raised: boolean): FabPos {
+  const vh = typeof window === "undefined" ? 640 : window.innerHeight;
+  const extra = raised ? 108 : 0;
+  return { ...clampFabPos(FAB_PAD + 6, vh - FAB_SIZE - FAB_NAV - extra), custom: false };
+}
+
+function readFabPos(): FabPos | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(FAB_POS_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<FabPos>;
+    if (typeof p.left !== "number" || typeof p.top !== "number") return null;
+    return { ...clampFabPos(p.left, p.top), custom: p.custom !== false };
+  } catch {
+    return null;
+  }
+}
+
+function writeFabPos(pos: FabPos) {
+  try {
+    localStorage.setItem(FAB_POS_KEY, JSON.stringify(pos));
+  } catch {
+    /* ignore */
+  }
+}
+
+function DraggableAssistantFab({ raised, onOpen }: { raised: boolean; onOpen: () => void }) {
+  const [pos, setPos] = useState<FabPos | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origTop: number;
+    moved: boolean;
+    active: boolean;
+    timer: number | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const saved = readFabPos();
+    setPos(saved ?? defaultFabPos(raised));
+    // فقط یک‌بار از حافظه بخوان؛ بعداً اگر سفارشی نبود با raised به‌روز می‌شود
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    setPos((prev) => {
+      if (!prev || prev.custom) return prev;
+      return defaultFabPos(raised);
+    });
+  }, [raised]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setPos((prev) => {
+        if (!prev) return prev;
+        if (!prev.custom) return defaultFabPos(raised);
+        const next = { ...prev, ...clampFabPos(prev.left, prev.top) };
+        writeFabPos(next);
+        return next;
+      });
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+  }, [raised]);
+
+  const beginDrag = () => {
+    if (!drag.current) return;
+    drag.current.active = true;
+    setDragging(true);
+  };
+
+  const onPointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    if (e.button != null && e.button !== 0) return;
+    const current = pos ?? defaultFabPos(raised);
+    drag.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origLeft: current.left,
+      origTop: current.top,
+      moved: false,
+      active: false,
+      timer: window.setTimeout(beginDrag, FAB_HOLD_MS),
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const onPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const d = drag.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (!d.active && Math.hypot(dx, dy) >= FAB_DRAG_PX) {
+      if (d.timer != null) {
+        window.clearTimeout(d.timer);
+        d.timer = null;
+      }
+      d.active = true;
+      setDragging(true);
+    }
+    if (!d.active) return;
+    e.preventDefault();
+    d.moved = true;
+    const next = { ...clampFabPos(d.origLeft + dx, d.origTop + dy), custom: true };
+    setPos(next);
+  };
+
+  const endPointer = (e: PointerEvent<HTMLButtonElement>, openIfTap: boolean) => {
+    const d = drag.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    if (d.timer != null) window.clearTimeout(d.timer);
+    const wasDrag = d.active && d.moved;
+    drag.current = null;
+    setDragging(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      /* already released */
+    }
+    if (wasDrag) {
+      setPos((prev) => {
+        const next = prev ?? defaultFabPos(raised);
+        writeFabPos({ ...next, custom: true });
+        return { ...next, custom: true };
+      });
+      return;
+    }
+    if (openIfTap) onOpen();
+  };
+
+  if (!pos) return null;
+
+  return (
+    <button
+      type="button"
+      data-tour="smart-assistant"
+      aria-label="دستیار هوشمند صوتی"
+      title="دستیار هوشمند — برای جابجایی نگه دارید"
+      className={`ai-fab${dragging ? " is-dragging" : ""}`}
+      style={{ left: pos.left, top: pos.top, right: "auto", bottom: "auto" }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(e) => endPointer(e, true)}
+      onPointerCancel={(e) => endPointer(e, false)}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <span className="ai-fab-glow" aria-hidden="true" />
+      <span className="ai-fab-aura" aria-hidden="true" />
+      <span className="ai-fab-orbit" aria-hidden="true" />
+      <span className="ai-fab-core">
+        <AssistantMark className="ai-fab-mark" />
+      </span>
+      <span className="ai-fab-spark" aria-hidden="true">
+        <Sparkles className="h-2.5 w-2.5" />
+      </span>
+    </button>
+  );
+}
+
 export function SmartAssistant() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const navigate = useNavigate();
   const [allProducts] = productsStore.useAll();
   const [allCustomers] = customersStore.useAll();
   const [allExpenses] = expensesStore.useAll();
+  const [allLedger] = ledgerStore.useAll();
   const [history] = invoice.useHistory();
   const [remindersList] = remindersStore.useAll();
   const [appSettings] = settings.useAll();
@@ -327,8 +522,9 @@ export function SmartAssistant() {
       customers: allCustomers,
       invoices: history,
       expenses: allExpenses,
+      manualLedger: allLedger,
     }),
-    [allProducts, allCustomers, history, allExpenses],
+    [allProducts, allCustomers, history, allExpenses, allLedger],
   );
 
   // ─── عملیات نوشتن در store (همه با امضای موجود خودِ store) ─────────────────
@@ -344,20 +540,43 @@ export function SmartAssistant() {
     vibrate(40);
   };
 
+  const applyCustomerExtras = (
+    customerId: string,
+    extra?: { phone?: string; settlementDate?: string },
+  ) => {
+    if (!extra?.phone && !extra?.settlementDate) return;
+    const latest = customersStore.getAll().find((x) => x.id === customerId);
+    if (!latest) return;
+    const next = {
+      ...latest,
+      phone: extra.phone || latest.phone,
+      settlementDate:
+        extra.settlementDate && customerBalance(latest) > 0
+          ? extra.settlementDate
+          : latest.settlementDate,
+    };
+    if (next.phone === latest.phone && next.settlementDate === latest.settlementDate) return;
+    customersStore.update(next);
+  };
+
   const createCustomerWithTx = (
     name: string,
     amount: number,
     txType: "debt" | "payment",
     note: string,
     at?: number,
+    extra?: { phone?: string; settlementDate?: string },
   ): Customer => {
     const parts = name.split(" ").filter(Boolean);
     const created = customersStore.add({
       firstName: parts[0] || "مشتری",
       lastName: parts.slice(1).join(" ") || undefined,
       note: "ساخته‌شده با دستیار صوتی",
+      phone: extra?.phone,
+      settlementDate: extra?.settlementDate,
     });
     addCustomerTx(created, amount, txType, note, at);
+    applyCustomerExtras(created.id, extra);
     return created;
   };
 
@@ -368,6 +587,7 @@ export function SmartAssistant() {
     settleAll: boolean,
     name: string,
     at?: number,
+    extra?: { phone?: string; settlementDate?: string },
   ): Card => {
     const resolved = resolveCustomerTx(role, amount, settleAll, customer);
     if ("error" in resolved) {
@@ -384,23 +604,33 @@ export function SmartAssistant() {
           title: `مشتری‌ای با نام «${name}» پیدا نشد؛ برای تسویه باید از قبل در فهرست باشد.`,
         };
       }
-      target = createCustomerWithTx(name, resolved.amount, resolved.type, resolved.note, at);
+      target = createCustomerWithTx(
+        name,
+        resolved.amount,
+        resolved.type,
+        resolved.note,
+        at,
+        extra,
+      );
       createdNew = true;
     } else {
       addCustomerTx(target, resolved.amount, resolved.type, resolved.note, at);
+      applyCustomerExtras(target.id, extra);
     }
-    const who = customerFullName(target);
+    const latest = customersStore.getAll().find((x) => x.id === target.id) ?? target;
+    const who = customerFullName(latest);
     const dateBit = at ? ` — ${formatJalaliDateTime(at)}` : "";
+    const dueBit = latest.settlementDate ? ` — تسویه تا ${latest.settlementDate}` : "";
+    const phoneBit = latest.phone ? ` — ${latest.phone}` : "";
     return {
       key: newKey(),
       heard: name,
       status: "done",
-      title: `${formatToman(resolved.amount)} ${ledgerLabel(role)} برای «${who}» ثبت شد${dateBit}`,
+      title: `${formatToman(resolved.amount)} ${ledgerLabel(role)} برای «${who}» ثبت شد${dateBit}${dueBit}${phoneBit}`,
       detail: createdNew
         ? "این مشتری در فهرست نبود — مشتری جدید ساخته شد."
         : role === "settle"
-          ? customerBalance(customersStore.getAll().find((x) => x.id === target!.id) ?? target) ===
-            0
+          ? customerBalance(latest) === 0
             ? "حساب تسویه شد."
             : undefined
           : undefined,
@@ -449,12 +679,24 @@ export function SmartAssistant() {
     navigate({ to: "/invoices", search: { q: name } });
   };
 
-  const addToInvoice = (product: Product, quantity: number): "ok" | "out" => {
-    if (stockStatus(product) === "out") return "out";
+  const addToInvoice = (product: Product, quantity: number, unitPrice?: number): "ok" | "out" => {
+    if (inventoryTrackingEnabled() && stockStatus(product) === "out") return "out";
     const current = invoice.getCurrent();
-    invoice.save(addProductToInvoiceQty(current, product, quantity));
+    invoice.save(addProductToInvoiceQty(current, product, quantity, { unitPrice }));
     vibrate(40);
     return "ok";
+  };
+
+  const addCustomInvoiceItem = (item: ParsedItem) => {
+    invoice.save(
+      addCustomInvoiceLine(invoice.getCurrent(), {
+        name: item.productPhrase,
+        price: item.unitPrice ?? 0,
+        quantity: item.quantity,
+        unit: item.unit,
+      }),
+    );
+    vibrate(40);
   };
 
   // ─── تبدیل نیت به کارت نتیجه ───────────────────────────────────────────────
@@ -463,16 +705,29 @@ export function SmartAssistant() {
     items.map((item) => {
       const best = item.candidates[0];
       if (item.confidence === "none" || !best) {
+        if (item.productPhrase.trim()) {
+          addCustomInvoiceItem(item);
+          const priceBit = item.unitPrice
+            ? ` · ${formatToman(item.unitPrice)}`
+            : " — قیمت را در فاکتور می‌توانید عوض کنید";
+          return {
+            key: newKey(),
+            heard,
+            status: "done" as const,
+            title: "به فاکتور اضافه شد",
+            detail: `${item.productPhrase} — ${formatNumber(item.quantity)} ${item.unit}${priceBit}`,
+          };
+        }
         return {
           key: newKey(),
           heard,
           status: "unknown" as const,
           title: `کالایی برای «${item.productPhrase}» پیدا نشد`,
-          detail: "می‌توانید متن را ویرایش کنید یا این کالا را در بخش محصولات اضافه کنید.",
+          detail: "می‌توانید متن را ویرایش کنید.",
         };
       }
       if (item.confidence === "high") {
-        const res = addToInvoice(best.product, item.quantity);
+        const res = addToInvoice(best.product, item.quantity, item.unitPrice);
         if (res === "out") {
           return {
             key: newKey(),
@@ -486,7 +741,7 @@ export function SmartAssistant() {
           heard,
           status: "done" as const,
           title: "به فاکتور اضافه شد",
-          detail: `${best.product.name} — ${formatNumber(item.quantity)} ${item.unit} · ${formatToman(best.product.price)}`,
+          detail: `${best.product.name} — ${formatNumber(item.quantity)} ${item.unit} · ${formatToman(item.unitPrice ?? best.product.price)}`,
         };
       }
       return {
@@ -502,6 +757,7 @@ export function SmartAssistant() {
     const heard = intent.raw;
     switch (intent.kind) {
       case "customer_debt": {
+        const extras = { phone: intent.phone, settlementDate: intent.settlementDate };
         if (intent.candidates.length === 0) {
           return [
             applyLedger(
@@ -511,6 +767,7 @@ export function SmartAssistant() {
               intent.settleAll,
               intent.customerName,
               intent.at,
+              extras,
             ),
           ];
         }
@@ -523,6 +780,7 @@ export function SmartAssistant() {
               intent.settleAll,
               intent.customerName,
               intent.at,
+              extras,
             ),
           ];
         }
@@ -542,6 +800,8 @@ export function SmartAssistant() {
               settleAll: intent.settleAll,
               name: intent.customerName,
               at: intent.at,
+              phone: intent.phone,
+              settlementDate: intent.settlementDate,
             },
           },
         ];
@@ -569,6 +829,31 @@ export function SmartAssistant() {
               ]
                 .filter(Boolean)
                 .join(" · ") || undefined,
+          },
+        ];
+      }
+
+      case "manual_ledger": {
+        const kindLabel =
+          intent.entryKind === "profit" ? "سود" : intent.entryKind === "note" ? "یادداشت" : "فروش";
+        ledgerStore.add({
+          ...emptyManualLedger(intent.entryKind),
+          kind: intent.entryKind,
+          amount: intent.amount,
+          title: intent.title,
+          at: intent.at,
+          source: "assistant",
+        });
+        vibrate(40);
+        return [
+          {
+            key: newKey(),
+            heard,
+            status: "done",
+            title: `${kindLabel} روزانه «${intent.title}» به مبلغ ${formatToman(intent.amount)} در گزارش ثبت شد`,
+            detail: intent.dateSpoken
+              ? formatJalaliDateTime(intent.at)
+              : "در بخش گزارش سود و درآمد، دفتر فروش دستی قابل مشاهده است.",
           },
         ];
       }
@@ -832,8 +1117,11 @@ export function SmartAssistant() {
 
   const pickCustomer = (card: Card, customer: Customer) => {
     if (card.choose?.type !== "customer") return;
-    const { amount, role, settleAll, name, at } = card.choose;
-    const result = applyLedger(customer, role, amount, settleAll, name, at);
+    const { amount, role, settleAll, name, at, phone, settlementDate } = card.choose;
+    const result = applyLedger(customer, role, amount, settleAll, name, at, {
+      phone,
+      settlementDate,
+    });
     replaceCard(card.key, {
       status: result.status,
       title: result.title,
@@ -843,9 +1131,12 @@ export function SmartAssistant() {
 
   const pickNewCustomer = (card: Card) => {
     if (card.choose?.type !== "customer") return;
-    const { amount, role, settleAll, name, at } = card.choose;
+    const { amount, role, settleAll, name, at, phone, settlementDate } = card.choose;
     if (role === "settle") return;
-    const result = applyLedger(undefined, role, amount, settleAll, name, at);
+    const result = applyLedger(undefined, role, amount, settleAll, name, at, {
+      phone,
+      settlementDate,
+    });
     replaceCard(card.key, {
       status: result.status,
       title: result.title,
@@ -891,50 +1182,35 @@ export function SmartAssistant() {
   const pickInvoiceProduct = (card: Card, product: Product) => {
     if (card.choose?.type !== "invoice-item") return;
     const { item } = card.choose;
-    const res = addToInvoice(product, item.quantity);
+    const res = addToInvoice(product, item.quantity, item.unitPrice);
     replaceCard(card.key, {
       status: res === "out" ? "unknown" : "done",
       title: res === "out" ? `موجودی «${product.name}» تمام شده است` : "به فاکتور اضافه شد",
       detail:
         res === "out"
           ? undefined
-          : `${product.name} — ${formatNumber(item.quantity)} ${product.unit ?? item.unit} · ${formatToman(product.price)}`,
+          : `${product.name} — ${formatNumber(item.quantity)} ${product.unit ?? item.unit} · ${formatToman(item.unitPrice ?? product.price)}`,
     });
   };
 
   if (HIDDEN_ON.includes(pathname)) return null;
 
+  const fab = (
+    <DraggableAssistantFab
+      raised={reminderToastVisible}
+      onOpen={() => {
+        markAssistantOpened();
+        setOpen(true);
+      }}
+    />
+  );
+
   return (
     <>
-      {/* دکمه‌ی شناور — بالای نوار پایین موبایل */}
-      <button
-        type="button"
-        data-tour="smart-assistant"
-        onClick={() => {
-          markAssistantOpened();
-          setOpen(true);
-        }}
-        aria-label="دستیار هوشمند صوتی"
-        title="دستیار هوشمند"
-        className="ai-fab fixed left-4 z-30 h-14 w-14"
-        style={{
-          bottom: reminderToastVisible
-            ? "calc(12rem + var(--safe-bottom))"
-            : "calc(5.25rem + var(--safe-bottom))",
-        }}
-      >
-        <span className="ai-fab-glow" aria-hidden="true" />
-        <span className="ai-fab-aura" aria-hidden="true" />
-        <span className="ai-fab-orbit" aria-hidden="true" />
-        <span className="ai-fab-core">
-          <AssistantMark className="ai-fab-mark" />
-        </span>
-        <span className="ai-fab-spark" aria-hidden="true">
-          <Sparkles className="h-2.5 w-2.5" />
-        </span>
-      </button>
+      {typeof document !== "undefined" ? createPortal(fab, document.body) : fab}
 
       <Drawer
+        shouldScaleBackground={false}
         open={open}
         onOpenChange={(v) => {
           if (v) {
@@ -952,10 +1228,9 @@ export function SmartAssistant() {
               دستیار هوشمند
             </DrawerTitle>
             <DrawerDescription className="text-xs">
-              مثلاً بپرسید «حساب امیرحسین کمالی چقدره؟» یا «کیا بهم بدهکارن؟» یا بگویید «۱۵۰ عدد
-              پیراهن با قیمت ۲۰۰ هزار تومان اضافه شود»، «آقای شهریاری طلبکار است»، «خانم کمالی ۲۵۰
-              هزار تومان را تسویه کرد»، «فاکتور آقای کمالی را باز کن» یا «یادآوری پرداخت بدهی ساعت
-              ۱۳:۳۰ تاریخ ۴ تیر ۱۴۰۵».
+              دستور بدهید یا سؤال بپرسید — مثلاً «امروز صد میلیون فروش داشتم»، «پنجاه میلیون سود
+              کردم»، «امروز چقدر سود داشتم»، «حساب امیرحسین کمالی چقدره؟»، «کیا بهم بدهکارن؟»، «۲ تا
+              نون»، یا «یادآوری پرداخت بدهی ساعت ۱۳:۳۰ تاریخ ۴ تیر ۱۴۰۵».
             </DrawerDescription>
           </DrawerHeader>
 
@@ -1071,6 +1346,16 @@ export function SmartAssistant() {
                         {card.detail && (
                           <div className="mt-0.5 text-foreground/80">{card.detail}</div>
                         )}
+                        {/گزارش/.test(`${card.title} ${card.detail ?? ""}`) && (
+                          <Link
+                            to="/reports"
+                            onClick={closeSheet}
+                            className="mt-2 inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent"
+                          >
+                            <BarChart3 className="h-3.5 w-3.5" />
+                            مشاهده گزارش
+                          </Link>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1094,6 +1379,14 @@ export function SmartAssistant() {
                           <Volume2 className="h-3.5 w-3.5" />
                           خواندن پاسخ
                         </button>
+                        <Link
+                          to="/reports"
+                          onClick={closeSheet}
+                          className="mt-2 mr-2 inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent"
+                        >
+                          <BarChart3 className="h-3.5 w-3.5" />
+                          گزارش کامل
+                        </Link>
                       </div>
                     </div>
                   )}

@@ -282,10 +282,31 @@ html[data-app="1"] .landing-page {
 }
 
 .ai-fab {
+  position: fixed;
+  z-index: 30;
   display: grid;
   place-items: center;
+  width: 3.5rem;
+  height: 3.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
   border-radius: 9999px;
+  background: transparent;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
   -webkit-tap-highlight-color: transparent;
+}
+
+.ai-fab.is-dragging {
+  z-index: 80;
+  cursor: grabbing;
+}
+
+.ai-fab.is-dragging .ai-fab-core {
+  transform: scale(1.08);
 }
 
 .ai-fab-glow {
@@ -362,6 +383,10 @@ html[data-app="1"] .landing-page {
 
 .ai-fab:active .ai-fab-core {
   transform: scale(0.92);
+}
+
+.ai-fab.is-dragging:active .ai-fab-core {
+  transform: scale(1.08);
 }
 
 .ai-fab-mark {

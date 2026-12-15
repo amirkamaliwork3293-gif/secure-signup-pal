@@ -12,12 +12,12 @@
  *   reminder            یادآوری با تاریخ شمسی و ساعت
  *   open_invoice        باز کردن فاکتورهای یک مشتری
  *   query               سؤال گزارشی (فقط خواندن)
+ *   manual_ledger       ثبت فروش/سود/یادداشت روزانه بدون فاکتور
  *   invoice_item        پیش‌فرض: همان رفتار فعلی «ثبت صوتی فاکتور»
  *   unknown             هیچ‌کدام
  *
- * قاعده‌ی مهم: هر جمله‌ای که به هیچ‌یک از نیت‌های بالا نخورد، دست‌نخورده به
- * `parseVoiceText` (موتور فعلی فاکتور) سپرده می‌شود؛ پس این لایه هیچ قابلیتی را
- * از بین نمی‌برد و فقط رویش اضافه می‌شود.
+ * قاعده‌ی مهم: دستورهای عملی (فاکتور، بدهی، هزینه، محصول، یادآوری) دست‌نخورده
+ * می‌مانند. جمله‌ی نامرتبط یا سؤال نامشخص دیگر به «کالا پیدا نشد» نمی‌افتد.
  */
 
 import {
@@ -27,21 +27,37 @@ import {
   jalaliToTimestamp,
   parseJalaliInput,
   toJalali,
+  toJalaliInputDate,
   type Customer,
   type Expense,
   type Invoice,
+  type ManualLedgerEntry,
+  type ManualLedgerKind,
   type Product,
 } from "@/lib/store";
 import {
+  extractSpokenMobile,
   matchProducts,
   normalizeFa,
   parseVoiceText,
   scoreProduct,
+  stripSpokenMobile,
   type ParseResult,
   type ParsedCandidate,
 } from "@/lib/voice/persian-nlu";
+import {
+  NUMBER_WORDS,
+  collectAmountRuns,
+  tokenToNumber,
+} from "@/lib/voice/fa-amount";
+import { isClearPersonWinner, matchPersons, scorePersonName } from "@/lib/voice/person-match";
 import { parseProductVoiceText, type ParsedProductItem } from "@/lib/voice/product-nlu";
-import { buildQueryAnswer, type QueryKind } from "@/lib/voice/assistant-queries";
+import {
+  buildQueryAnswer,
+  type QueryKind,
+  type QueryRange,
+  type QuerySpec,
+} from "@/lib/voice/assistant-queries";
 
 // ─── انواع ────────────────────────────────────────────────────────────────────
 
@@ -50,6 +66,8 @@ export type AssistantContext = {
   customers: Customer[];
   invoices: Invoice[];
   expenses: Expense[];
+  /** ثبت‌های دستی فروش/سود روز — برای پاسخ گزارش‌ها */
+  manualLedger?: ManualLedgerEntry[];
   /** «اکنون» — فقط برای تاریخ‌های نسبی و تست */
   now?: number;
 };
@@ -75,8 +93,12 @@ export type AssistantIntent =
       role: CustomerLedgerRole;
       /** تسویه بدون مبلغ → کل مانده در لحظه‌ی اجرا */
       settleAll: boolean;
-      /** اگر کاربر تاریخ گفته باشد، زمان تراکنش */
+      /** اگر کاربر تاریخ تراکنش گفته باشد (نه موعد تسویه) */
       at?: number;
+      /** موعد تسویه شمسی YYYY/MM/DD — «تا تاریخ ۳۰ مهر» */
+      settlementDate?: string;
+      /** موبایل گفته‌شده همراه نام */
+      phone?: string;
       /** نزدیک‌ترین مشتری‌های موجود، مرتب بر اساس امتیاز */
       candidates: CustomerCandidate[];
       /** یک تطبیق واضح وجود دارد → بدون پرسیدن ثبت شود */
@@ -128,137 +150,19 @@ export type AssistantIntent =
       invoices: Invoice[];
       clearWinner: boolean;
     }
+  | {
+      kind: "manual_ledger";
+      raw: string;
+      entryKind: ManualLedgerKind;
+      amount: number;
+      title: string;
+      at: number;
+      dateSpoken: boolean;
+    }
   | { kind: "invoice_item"; raw: string; result: ParseResult }
   | { kind: "unknown"; raw: string; reason: string };
 
 // ─── اعداد و مبالغ ────────────────────────────────────────────────────────────
-
-const NUMBER_WORDS: Record<string, number> = {
-  صفر: 0,
-  یک: 1,
-  یه: 1,
-  دو: 2,
-  سه: 3,
-  چهار: 4,
-  چار: 4,
-  پنج: 5,
-  پنح: 5,
-  شش: 6,
-  شیش: 6,
-  هفت: 7,
-  هشت: 8,
-  نه: 9,
-  ده: 10,
-  یازده: 11,
-  دوازده: 12,
-  سیزده: 13,
-  چهارده: 14,
-  پانزده: 15,
-  پونزده: 15,
-  شانزده: 16,
-  شونزده: 16,
-  هفده: 17,
-  هجده: 18,
-  هیجده: 18,
-  نوزده: 19,
-  بیست: 20,
-  سی: 30,
-  چهل: 40,
-  پنجاه: 50,
-  شصت: 60,
-  هفتاد: 70,
-  هشتاد: 80,
-  نود: 90,
-  صد: 100,
-  دویست: 200,
-  سیصد: 300,
-  چهارصد: 400,
-  پانصد: 500,
-  پونصد: 500,
-  ششصد: 600,
-  هفتصد: 700,
-  هشتصد: 800,
-  نهصد: 900,
-};
-
-const MULTIPLIERS: Record<string, number> = {
-  هزار: 1000,
-  هزارتا: 1000,
-  میلیون: 1_000_000,
-  ملیون: 1_000_000,
-  میلیارد: 1_000_000_000,
-  ملیارد: 1_000_000_000,
-};
-
-const CURRENCY_WORDS = new Set(["تومان", "تومن", "ریال"]);
-
-function tokenToNumber(t: string): number | undefined {
-  if (/^\d+(\.\d+)?$/.test(t)) return parseFloat(t);
-  if (t in NUMBER_WORDS) return NUMBER_WORDS[t];
-  return undefined;
-}
-
-function isNumberToken(t: string): boolean {
-  return tokenToNumber(t) !== undefined || t in MULTIPLIERS;
-}
-
-type AmountRun = {
-  amount: number;
-  /** ایندکس اولین توکن عددی */
-  from: number;
-  /** ایندکس بعد از آخرین توکن مصرف‌شده (شامل واحد پول) */
-  to: number;
-  /** واحد پول یا ضریب (هزار/میلیون) دیده شد → این عدد به‌احتمال زیاد «مبلغ» است */
-  hasAnchor: boolean;
-};
-
-/** همه‌ی عبارت‌های عددی یک جمله («۲۵۰ هزار تومان»، «۴۵ میلیون»، «۴۵۰۰۰») */
-function collectAmountRuns(tokens: string[]): AmountRun[] {
-  const runs: AmountRun[] = [];
-  let i = 0;
-  while (i < tokens.length) {
-    if (!isNumberToken(tokens[i])) {
-      i++;
-      continue;
-    }
-    let j = i;
-    let total = 0;
-    let current = 0;
-    let hasAnchor = false;
-    while (j < tokens.length) {
-      const t = tokens[j];
-      // «دویست و پنجاه» — «و» بین دو عدد بخشی از همان مبلغ است
-      if (t === "و" && j + 1 < tokens.length && isNumberToken(tokens[j + 1])) {
-        j++;
-        continue;
-      }
-      if (t in MULTIPLIERS) {
-        total += (current || 1) * MULTIPLIERS[t];
-        current = 0;
-        hasAnchor = true;
-        j++;
-        continue;
-      }
-      const n = tokenToNumber(t);
-      if (n === undefined) break;
-      current += n;
-      j++;
-    }
-    let end = j;
-    let rial = false;
-    if (end < tokens.length && CURRENCY_WORDS.has(tokens[end])) {
-      rial = tokens[end] === "ریال";
-      hasAnchor = true;
-      end++;
-    }
-    let amount = total + current;
-    // مبالغ همیشه به تومان ذخیره می‌شوند؛ ریال تقسیم بر ۱۰
-    if (rial) amount = Math.round(amount / 10);
-    if (amount > 0) runs.push({ amount, from: i, to: end, hasAnchor });
-    i = Math.max(end, i + 1);
-  }
-  return runs;
-}
 
 /**
  * انتخاب «مبلغ» از میان عبارت‌های عددی جمله: اولویت با عبارتی که واحد پول یا
@@ -323,31 +227,13 @@ function joinClean(tokens: string[], isNoise: (t: string) => boolean): string {
     .trim();
 }
 
-// ─── تطبیق مشتری (همان امتیازدهی رشته‌ای محصولات) ─────────────────────────────
-
-/**
- * امتیاز تطبیق نام گفته‌شده با یک مشتری. از همان `scoreProduct` استفاده می‌شود
- * (تابع کاملاً عمومی روی دو رشته است) تا رفتار fuzzy در کل برنامه یکسان بماند.
- */
-function scoreCustomer(phrase: string, c: Customer): number {
-  const full = customerFullName(c);
-  return Math.max(
-    scoreProduct(phrase, full),
-    scoreProduct(phrase, c.firstName || ""),
-    c.lastName ? scoreProduct(phrase, c.lastName) : 0,
-  );
-}
+// ─── تطبیق مشتری (نام کوچک متفاوت = شخص دیگر، نه برنده‌ی فامیلی) ─────────────
 
 function matchCustomers(phrase: string, list: Customer[]): CustomerCandidate[] {
-  if (!phrase.trim()) return [];
-  return list
-    .map((customer) => ({ customer, score: scoreCustomer(phrase, customer) }))
-    .filter((c) => c.score > 0.3)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4);
+  return matchPersons(phrase, list).map((c) => ({ customer: c.customer, score: c.score }));
 }
 
-/** یک برنده‌ی واضح: امتیاز بالا و فاصله‌ی کافی از نفر دوم (مثل persian-nlu) */
+/** برنده‌ی واضح برای کالا — برای شخص از isClearPersonWinner استفاده می‌شود */
 function isClearWinner(scores: number[]): boolean {
   const [best, second] = scores;
   if (best === undefined) return false;
@@ -357,38 +243,187 @@ function isClearWinner(scores: number[]): boolean {
 // ─── الگوهای تشخیص نیت ────────────────────────────────────────────────────────
 // همه‌ی الگوها روی متنِ نرمال‌شده نوشته شده‌اند (آ→ا، ي→ی، بدون نیم‌فاصله).
 
-const RE_REMINDER = /یاداور|یادم بنداز|یادم باشه|به یادم/;
+const RE_REMINDER =
+  /یاداور|یادم بنداز|یادم باشه|به یادم|یادآوری|الارم|آلارم|یادم نره|یادُم نره|ریمایندر|بیدارم کن|یاد من باش/;
 const RE_PRICE_EDIT =
   /ویرایش قیمت|تغییر قیمت|قیمت جدید|قیمتش? ?(رو|را)? ?(عوض|اصلاح|تغییر)|قیمت.*(بشه|بشود|بکن|کن|بذار|بزن)|قیمتش? ?(بشه|بشود)/;
 /** طلبکار = مشتری از ما طلب دارد (مانده منفی). جدا از «بدهکار». */
 const RE_CREDITOR = /طلبکار|(بهش|به او|بهشون) بدهکارم|بدهکارم به|به .{1,40} بدهکارم|از من طلب/;
-const RE_DEBTOR = /بدهکار|بدهی|طلب داره|طلب دارد|نسیه اش|نسیه/;
+const RE_DEBTOR = /بدهکار|بدهی|طلب داره|طلب دارد|نسیه اش|نسیه|بدهکاره|بدهکارشه|ازش طلب/;
 const RE_SETTLE = /تسویه|پرداخت کرد|واریز کرد|صاف کرد|حساب ?(رو|را)? ?داد|پس داد/;
 const RE_LEDGER = /طلبکار|بدهکار|بدهی|طلب|نسیه اش|تسویه|پرداخت کرد|واریز کرد/;
-const RE_EXPENSE = /هزینه|اجاره|قبض|حقوق|فیش|خرج/;
+const RE_EXPENSE = /هزینه|اجاره|قبض|حقوق|فیش|خرج|قسط|پول آب|پول برق|پول گاز|شارژ ساختمان/;
 const RE_APPLY_ALL = /همه|همشون|همه شون|تمام|هرچی|هر چی|هرچه/;
 /** افزودن کالا به فهرست محصولات — نه به فاکتور جاری */
 const RE_PRODUCT_ADD =
-  /ثبت محصول|محصول جدید|به محصولات|تو محصولات|در محصولات|موجودی .*اضافه|اضافه شود|اضافه بشه|اضافه کن|اضافه بکن/;
+  /ثبت محصول|محصول جدید|(?:به|تو|در|روی)\s+محصولات\w*|(?:به|تو|در)\s+کالاها?\w*|لیست کالا|موجودی .{0,24}اضافه/;
 const RE_TO_INVOICE = /به فاکتور|روی فاکتور|تو فاکتور/;
 const RE_OPEN_INVOICE =
-  /فاکتور.{0,48}(باز کن|بازکن|نشون بده|نشان بده|بیار|بده ببینم|پیدا کن)|باز کن.{0,24}فاکتور|(برو( به)?|ببر( به)?) فاکتور/;
+  /فاکتور.{0,48}(باز کن|بازکن|نشون بده|نشان بده|بیار|بده ببینم|پیدا کن|چیه|چیست|کجاست)|باز کن.{0,24}فاکتور|(برو( به)?|ببر( به)?) فاکتور/;
+/** ثبت فروش/سود روزانه بدون فاکتور — جدا از سؤال «چقدر فروختم» */
+const RE_MANUAL_SALES = /فروش|فروشم|فروختم|درآمد|درامد/;
+const RE_MANUAL_PROFIT = /سود|سودم|سوددهی|سوداوری|درآوردم|در اوردم/;
+const RE_LEDGER_WRITE = /ثبت کن|ثبت بکن|بنویس|یادداشت|بزن تو گزارش/;
+const RE_QUESTION_MARKERS = /چقدر|چقد|چنده|چیه|چیست|گزارش|\bبگو\b/;
 
-const QUERY_PATTERNS: { kind: QueryKind; re: RegExp }[] = [
-  { kind: "most_profitable", re: /پرسود|پر سود|بیشترین سود|سود اورترین|سوداورترین/ },
-  { kind: "least_profitable", re: /کم سود|کمسود|کمترین سود|بی سود|بیسود/ },
-  { kind: "best_customers", re: /بهترین مشتری|مشتری برتر|وفادارترین مشتری|بیشترین خرید/ },
-  { kind: "top_selling", re: /پرفروش|پر فروش|بیشترین فروش|بیشتر فروش رفته/ },
-  {
-    kind: "debtors",
-    re: /چند تا بدهکار|چندتا بدهکار|تعداد بدهکار|بدهکارها|بدهکارانم|چقدر طلب|طلبم چقدر|جمع بدهی/,
-  },
-  { kind: "today_sales", re: /امروز چقدر فروخت|فروش امروز|چقدر فروش داشتم|فروش امروزم/ },
-  {
-    kind: "month_expenses",
-    re: /چقدر هزینه|جمع هزینه|هزینه ها?ی این ماه|هزینه این ماه|هزینه ها?ی ماه/,
-  },
-];
+/** نشانه‌ی سؤال / گزارش — برای جدا کردن پرسش از دستور ثبت */
+function looksLikeQuestion(norm: string): boolean {
+  return /(چقدر|چقد|چند\s*تا|چندتا|چنده|چیه|چیست|کیه|کیست|گزارش|بگو\b|داشتم|کردم|فروختم|درآوردم|در اوردم|گیرم|وضعیت حساب|حسابش|بدهکاره|طلبکاره)/.test(
+    norm,
+  );
+}
+
+function extractQueryRange(norm: string): QueryRange | undefined {
+  if (/دیروز/.test(norm)) return "yesterday";
+  if (/امروز/.test(norm)) return "today";
+  if (/این\s*هفته|هفته\s*(ی\s*)?(جاری|الان)/.test(norm)) return "week";
+  if (/این\s*ماه|ماه\s*(جاری|الان)|ماه\s*چقدر/.test(norm)) return "month";
+  if (/امسال|این\s*سال|سال\s*(جاری|الان)/.test(norm)) return "year";
+  if (/(از\s*اول|از\s*ابتدا|تا\s*الان|کل\s*(سود|فروش|هزینه)|همه\s*(ی\s*)?(سود|فروش))/.test(norm))
+    return "all";
+  return undefined;
+}
+
+const QUERY_NAME_NOISE = new Set([
+  "است",
+  "هست",
+  "هستش",
+  "شد",
+  "شده",
+  "چقدر",
+  "چقد",
+  "چند",
+  "چیه",
+  "چیست",
+  "کیه",
+  "بگو",
+  "گزارش",
+  "وضعیت",
+  "حساب",
+  "حسابش",
+  "مانده",
+  "داره",
+  "دارد",
+  "دارم",
+  "هست",
+  "من",
+  "رو",
+  "را",
+  "به",
+  "از",
+  "برای",
+  "و",
+]);
+
+function extractQueryCustomerName(norm: string): string {
+  return joinClean(tokensOf(norm), (t) => {
+    if (HONORIFICS.has(t) || QUERY_NAME_NOISE.has(t) || isWhenNoise(t)) return true;
+    return /^(بدهکار|طلبکار|بدهی|طلب|چقدر|چند)/.test(t);
+  });
+}
+
+/**
+ * تشخیص نیت پرسشی. الگوهای خاص‌تر اول می‌آیند تا «پرسودترین» با «چقدر سود»
+ * قاطی نشود، و سؤال وضعیت مشتری قبل از دستور ثبت بدهی گرفته شود.
+ */
+function detectQuery(norm: string): QuerySpec | null {
+  const range = extractQueryRange(norm);
+  const q = looksLikeQuestion(norm);
+  const reportCue = q || !!range || /^(سود|سودم|فروش|فروشم|گزارش)$/.test(norm);
+
+  if (/(پرسود|پر سود|بیشترین سود|سود اورترین|سوداورترین)/.test(norm)) {
+    return { kind: "most_profitable", range };
+  }
+  if (/(کم سود|کمسود|کمترین سود|بی سود|بیسود)/.test(norm)) {
+    return { kind: "least_profitable", range };
+  }
+  if (/(بهترین مشتری|مشتری برتر|وفادارترین مشتری|بیشترین خرید)/.test(norm)) {
+    return { kind: "best_customers", range };
+  }
+  if (/(پرفروش|پر فروش|بیشترین فروش|بیشتر فروش رفته)/.test(norm)) {
+    return { kind: "top_selling", range };
+  }
+  if (/(کم\s*بود|رو\s*به\s*اتمام|موجودی\s*کم|کالاهای?\s*تمام|ته\s*کشید)/.test(norm) && reportCue) {
+    return { kind: "low_stock" };
+  }
+  if (/(چند\s*(تا\s*)?فاکتور|تعداد فاکتور|چند فاکتور)/.test(norm)) {
+    return { kind: "invoice_count", range };
+  }
+
+  const genericDebtors =
+    /چند\s*تا\s*بدهکار|چندتا بدهکار|تعداد بدهکار|بدهکارها|بدهکاران|جمع بدهی|چقدر طلب(?!کار)|طلبم چقدر/.test(
+      norm,
+    );
+  const genericCreditors = /چند\s*تا\s*طلبکار|چندتا طلبکار|طلبکارها|طلبکاران|جمع طلبکاری/.test(
+    norm,
+  );
+  if (genericDebtors) return { kind: "debtors" };
+  if (genericCreditors) return { kind: "creditors" };
+
+  if (
+    (/(وضعیت حساب|حسابش|مانده حساب)/.test(norm) || (/(بدهکار|طلبکار|بدهی)/.test(norm) && q)) &&
+    !genericDebtors &&
+    !genericCreditors
+  ) {
+    const customerName = extractQueryCustomerName(norm);
+    if (customerName) return { kind: "customer_status", customerName };
+    if (/(طلبکار)/.test(norm)) return { kind: "creditors" };
+    if (/(بدهکار|بدهی)/.test(norm)) return { kind: "debtors" };
+  }
+
+  if (/(سود\s*خالص|سود\s*بعد|سود\s*واقعی|برام\s*موند|چقدر\s*برام)/.test(norm)) {
+    return { kind: "net_profit", range };
+  }
+  if (/(سود|سودم|سوددهی|سوداوری|درآوردم|در اوردم|گیرم)/.test(norm) && reportCue) {
+    return { kind: "profit", range };
+  }
+
+  if (/(فروش|فروختم|فروشم|درآمد)/.test(norm) && !RE_PRODUCT_ADD.test(norm) && reportCue) {
+    return { kind: "sales", range };
+  }
+
+  if (RE_EXPENSE.test(norm)) {
+    const expenseQuestion = /(چقدر|جمع|گزارش|داشتم|کردم|چیه)/.test(norm);
+    const money = collectAmountRuns(tokensOf(norm)).some((r) => r.hasAnchor || r.amount >= 1000);
+    // «چقدر هزینه کردم» / «هزینه این ماه» سؤال است؛ «ماهانه ۴۵ میلیون هزینه اجاره» ثبت است
+    if (expenseQuestion || (range && !money)) {
+      return { kind: "expenses", range };
+    }
+  }
+
+  if (/گزارش/.test(norm) && (q || range || /^گزارش/.test(norm))) {
+    return { kind: "snapshot", range };
+  }
+
+  return null;
+}
+
+/** افزودن به فهرست محصولات — جمله‌بندی آزاد («به محصولاتم اضافه کن») */
+function looksLikeProductAdd(norm: string): boolean {
+  if (RE_TO_INVOICE.test(norm)) return false;
+  if (RE_PRODUCT_ADD.test(norm)) return true;
+  const catalog = /محصول|کالاها|لیست کالا/.test(norm);
+  const addToList = /اضافه(?:\s*(?:شود|بشه|کن(?:م|ید|ین)?|بکن(?:م)?))|بذار|بگذار/.test(norm);
+  if (addToList && catalog) return true;
+  // «۱۵۰ عدد پیراهن با قیمت ۲۰۰ هزار اضافه شود» بدون گفتن «محصولات»
+  if (/اضافه شود|اضافه بشه/.test(norm) && /قیمت|هر\s*عدد/.test(norm)) return true;
+  return false;
+}
+
+/** «۲ تا نون»، «سه عدد شیر»، «به فاکتور اضافه کن» — دستور ثبت فاکتور است */
+function looksLikeInvoiceCommand(norm: string): boolean {
+  if (RE_TO_INVOICE.test(norm)) return true;
+  if (/\d+(\.\d+)?\s*(تا|عدد|کیلو|کیلوگرم|گرم|دونه|دونا|تاي)/.test(norm)) return true;
+  if (/هر\s*(عدد|تا|دونه|کدوم|کدام)/.test(norm) && collectAmountRuns(tokensOf(norm)).some((r) => r.hasAnchor)) {
+    return true;
+  }
+  const tokens = tokensOf(norm);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (tokenToNumber(tokens[i]) === undefined) continue;
+    if (/^(تا|عدد|کیلو|کیلوگرم|گرم|دونه|دونا)$/.test(tokens[i + 1])) return true;
+  }
+  return false;
+}
 
 // ─── واژه‌های بی‌اثر هر نیت ───────────────────────────────────────────────────
 
@@ -479,6 +514,17 @@ const DEBT_NOISE = new Set([
   "بزن",
   "نسیه",
   "و",
+  "شماره",
+  "تلفن",
+  "موبایل",
+  "همراه",
+  "تا",
+  "تاریخ",
+  "مهلت",
+  "سررسید",
+  "موعد",
+  "تسویه",
+  "با",
 ]);
 
 function isDebtNoise(t: string): boolean {
@@ -524,6 +570,114 @@ const EXPENSE_NOISE = new Set([
 function isExpenseNoise(t: string): boolean {
   if (EXPENSE_NOISE.has(t) || isWhenNoise(t)) return true;
   return /^(هزینه|خرج)/.test(t);
+}
+
+const LEDGER_NOISE = new Set([
+  "است",
+  "هست",
+  "شد",
+  "شده",
+  "بود",
+  "بوده",
+  "میشه",
+  "بشه",
+  "من",
+  "رو",
+  "را",
+  "هم",
+  "مبلغ",
+  "ثبت",
+  "کن",
+  "بنویس",
+  "بزن",
+  "یه",
+  "یک",
+  "و",
+  "تو",
+  "در",
+  "گزارش",
+  "دفتر",
+  "داشتم",
+  "کردم",
+  "فروختم",
+  "فروش",
+  "فروشم",
+  "سود",
+  "سودم",
+  "سوددهی",
+  "درآمد",
+  "درامد",
+  "تومان",
+  "تومن",
+  "ریال",
+]);
+
+function isLedgerNoise(t: string): boolean {
+  if (LEDGER_NOISE.has(t) || isWhenNoise(t)) return true;
+  return /^(درآوردم|گیرم|یادداشت)/.test(t);
+}
+
+function hasSpokenMoney(norm: string): boolean {
+  const runs = collectAmountRuns(tokensOf(norm));
+  return runs.some((r) => r.hasAnchor || r.amount >= 1000);
+}
+
+/**
+ * «امروز صد میلیون فروش داشتم» ثبت است؛ «امروز چقدر فروش داشتم» سؤال است.
+ * مبلغ + (فروش/سود/درآمد/ثبت کن) و بدون واژه‌ی پرسشی.
+ */
+function looksLikeManualLedger(norm: string): boolean {
+  if (RE_QUESTION_MARKERS.test(norm)) return false;
+  if (RE_PRICE_EDIT.test(norm) || RE_PRODUCT_ADD.test(norm) || RE_REMINDER.test(norm)) return false;
+  if (RE_OPEN_INVOICE.test(norm) || RE_TO_INVOICE.test(norm)) return false;
+  if (
+    RE_LEDGER.test(norm) ||
+    RE_CREDITOR.test(norm) ||
+    RE_SETTLE.test(norm) ||
+    RE_DEBTOR.test(norm)
+  )
+    return false;
+  if (RE_EXPENSE.test(norm) && !RE_MANUAL_SALES.test(norm) && !RE_MANUAL_PROFIT.test(norm))
+    return false;
+  if (!hasSpokenMoney(norm)) return false;
+  if (RE_MANUAL_SALES.test(norm) || RE_MANUAL_PROFIT.test(norm) || RE_LEDGER_WRITE.test(norm))
+    return true;
+  // «امروز ۱۰۰ میلیون داشتم» بدون واژه فروش/سود — برای فروشنده معمولاً یعنی فروش روز
+  if (/(داشتم|کردم|بود)/.test(norm) && !looksLikeInvoiceCommand(norm)) return true;
+  return false;
+}
+
+function parseManualLedger(raw: string, norm: string, ctx: AssistantContext): AssistantIntent {
+  const now = ctx.now ?? Date.now();
+  const when = extractWhen(raw, now, 12);
+  const work = when.restNorm || norm;
+  const { amount, restTokens } = extractAmount(tokensOf(work));
+  if (amount <= 0) {
+    return {
+      kind: "unknown",
+      raw,
+      reason:
+        "مبلغ را نفهمیدم. مثلاً بگویید «امروز صد میلیون فروش داشتم» یا «پنجاه میلیون سود کردم».",
+    };
+  }
+  const hasSales = RE_MANUAL_SALES.test(norm);
+  const hasProfit = RE_MANUAL_PROFIT.test(norm);
+  let entryKind: ManualLedgerKind = "sales";
+  if (hasProfit && !hasSales) entryKind = "profit";
+  else if (hasSales) entryKind = "sales";
+  else if (RE_LEDGER_WRITE.test(norm) && !hasSales && !hasProfit) entryKind = "note";
+  const cleaned = joinClean(restTokens, isLedgerNoise);
+  const fallback =
+    entryKind === "profit" ? "سود روز" : entryKind === "note" ? "یادداشت روز" : "فروش روز";
+  return {
+    kind: "manual_ledger",
+    raw,
+    entryKind,
+    amount,
+    title: cleaned || fallback,
+    at: when.dateSpoken || when.timeSpoken ? when.at : now,
+    dateSpoken: when.dateSpoken,
+  };
 }
 
 const PRICE_EDIT_NOISE = new Set([
@@ -620,7 +774,7 @@ const REMINDER_NOISE = new Set([
 
 function isReminderNoise(t: string): boolean {
   if (REMINDER_NOISE.has(t) || isWhenNoise(t)) return true;
-  return /^(یاداور|یادم|یاد|بنداز|باشه)/.test(t) || /^\d+$/.test(t);
+  return /^(یاداور|یادم|یاد|بنداز|باشه|الارم|نره)/.test(t) || /^\d+$/.test(t);
 }
 
 function isWhenNoise(t: string): boolean {
@@ -846,13 +1000,26 @@ function detectLedgerRole(norm: string): CustomerLedgerRole {
   return "debtor";
 }
 
+/** «تا تاریخ ۳۰ مهر» / «مهلت ۱۵ فروردین» → موعد تسویه، نه زمان ثبت تراکنش */
+function peelDueDate(raw: string, now: number): { dueAt?: number; restRaw: string } {
+  const semi = normalizeKeepSeparators(raw);
+  const m = semi.match(/\s+(تا(?:\s*تاریخ)?|مهلت|سررسید|موعد(?:\s*تسویه)?)\s+(.+)$/);
+  if (!m || m.index === undefined) return { restRaw: raw };
+  const dueWhen = extractWhen(m[2], now, 9);
+  if (!dueWhen.dateSpoken) return { restRaw: raw };
+  return { dueAt: dueWhen.at, restRaw: semi.slice(0, m.index).trim() };
+}
+
 // ─── نیت‌ها ───────────────────────────────────────────────────────────────────
 
 function parseCustomerDebt(raw: string, norm: string, ctx: AssistantContext): AssistantIntent {
   const now = ctx.now ?? Date.now();
-  const when = extractWhen(raw, now, 12);
+  const phone = extractSpokenMobile(raw);
+  const peeled = peelDueDate(stripSpokenMobile(raw), now);
+  const settlementDate = peeled.dueAt ? toJalaliInputDate(peeled.dueAt) : undefined;
+  const when = extractWhen(peeled.restRaw, now, 12);
   const role = detectLedgerRole(norm);
-  const work = when.restNorm || norm;
+  const work = when.restNorm || normalizeFa(peeled.restRaw) || norm;
   const { amount, restTokens } = extractAmount(tokensOf(work));
   const name = joinClean(restTokens, isDebtNoise);
   const settleAll = role === "settle" && amount <= 0;
@@ -886,8 +1053,10 @@ function parseCustomerDebt(raw: string, norm: string, ctx: AssistantContext): As
     role,
     settleAll,
     at: when.dateSpoken || when.timeSpoken ? when.at : undefined,
+    settlementDate,
+    phone,
     candidates,
-    clearWinner: isClearWinner(candidates.map((c) => c.score)),
+    clearWinner: isClearPersonWinner(candidates),
   };
 }
 
@@ -953,11 +1122,23 @@ function parseReminder(raw: string, norm: string, ctx: AssistantContext): Assist
   };
 }
 
-const PRODUCT_ADD_NOISE =
-  /ثبت محصول|محصول جدید|به محصولات|تو محصولات|در محصولات|موجودی|اضافه شود|اضافه بشه|اضافه کن|اضافه بکن|اضافه/g;
+function stripProductAddNoise(norm: string): string {
+  return norm
+    .replace(/ثبت\s*محصول(ات)?/g, " ")
+    .replace(/محصول\s*جدید/g, " ")
+    .replace(/(?:به|تو|در|روی)\s+محصولات\w*/g, " ")
+    .replace(/محصولات\w*/g, " ")
+    .replace(/(?:به|تو|در)\s+کالاها?\w*/g, " ")
+    .replace(/لیست\s+کالاها?\w*/g, " ")
+    .replace(/موجودی/g, " ")
+    .replace(/اضافه(?:\s*(?:شود|بشه|کن(?:م|ید|ین)?|بکن(?:م)?))?/g, " ")
+    .replace(/بذار|بگذار/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 function parseProductAdd(raw: string, norm: string): AssistantIntent {
-  const cleaned = norm.replace(PRODUCT_ADD_NOISE, " ").replace(/\s+/g, " ").trim();
+  const cleaned = stripProductAddNoise(norm);
   const result = parseProductVoiceText(cleaned || raw);
   const items = result.items.filter((i) => i.name.trim());
   if (items.length === 0) {
@@ -965,7 +1146,7 @@ function parseProductAdd(raw: string, norm: string): AssistantIntent {
       kind: "unknown",
       raw,
       reason:
-        "مشخصات محصول را نفهمیدم. مثلاً بگویید «۱۵۰ عدد پیراهن با قیمت ۲۰۰ هزار تومان اضافه شود».",
+        "مشخصات محصول را نفهمیدم. مثلاً بگویید «۲۰ تا شلوار هر عدد یک میلیون تومان به محصولات اضافه کن».",
     };
   }
   return { kind: "product_add", raw, items };
@@ -999,6 +1180,9 @@ const OPEN_INVOICE_NOISE = new Set([
   "این",
   "مربوط",
   "مال",
+  "چیه",
+  "چیست",
+  "کجاست",
   "و",
 ]);
 
@@ -1021,12 +1205,15 @@ function invoicesMatchingName(name: string, ctx: AssistantContext): Invoice[] {
   for (const inv of ctx.invoices) {
     const c = inv.customer;
     if (!c) continue;
-    const score = Math.max(
-      scoreProduct(name, [c.firstName, c.lastName].filter(Boolean).join(" ")),
-      scoreProduct(name, c.firstName || ""),
-      scoreProduct(name, c.lastName || ""),
-    );
-    if (score > 0.45) add(inv);
+    const fake = {
+      id: inv.id,
+      firstName: c.firstName || "",
+      lastName: c.lastName,
+      phone: c.phone,
+      createdAt: 0,
+      txs: [],
+    };
+    if (scorePersonName(name, fake) >= 0.4) add(inv);
   }
   return out;
 }
@@ -1048,7 +1235,7 @@ function parseOpenInvoice(raw: string, norm: string, ctx: AssistantContext): Ass
     customerName: name,
     candidates,
     invoices,
-    clearWinner: isClearWinner(candidates.map((c) => c.score)) || invoices.length > 0,
+    clearWinner: isClearPersonWinner(candidates),
   };
 }
 
@@ -1094,7 +1281,7 @@ function lookupBalance(raw: string, norm: string, customers: Customer[]): Assist
       /\d|تومان|تومن|پرداخت|تسویه|ثبت|اضافه|کرد|داد|بزن|کن/.test(phrase))
   )
     return null;
-  if (/چند ?تا بدهکار|تعداد بدهکار/.test(phrase)) return null;
+  if (/(چند ?تا|تعداد) (بدهکار|طلبکار)/.test(phrase)) return null;
   const name = tokensOf(phrase)
     .filter(
       (word) =>
@@ -1104,7 +1291,7 @@ function lookupBalance(raw: string, norm: string, customers: Customer[]): Assist
         !/^(بدهکار|طلبکار|بدهی|طلب|داره|دارد|دارم|پرداخت|تسویه|واریز)/.test(word),
     )
     .join(" ");
-  if (!name && detectQueryKind(norm)) return null;
+  if (!name && detectQuery(norm)) return null;
   if (!name)
     return {
       kind: "unknown",
@@ -1135,23 +1322,20 @@ function lookupBalance(raw: string, norm: string, customers: Customer[]): Assist
   return { kind: "balance_lookup", raw, ids, heading: "حساب کدام مشتری را می‌خواهید؟" };
 }
 
-function detectQueryKind(norm: string): QueryKind | null {
-  for (const q of QUERY_PATTERNS) if (q.re.test(norm)) return q.kind;
-  return null;
-}
-
 // ─── تابع اصلی ────────────────────────────────────────────────────────────────
 
 /**
  * تشخیص نیت یک دستور صوتی. ترتیب بررسی مهم است:
  *   ۱) یادآوری
  *   ۲) باز کردن فاکتور — پیش از بدهی، چون «فاکتور آقای …» نام مشتری دارد
- *   ۳) سؤال گزارشی — پیش از «بدهی»، چون «چند تا بدهکار دارم؟» فقط یک سؤال است
- *   ۴) ویرایش قیمت
- *   ۵) افزودن محصول به فهرست کالاها
- *   ۶) بدهی / طلبکاری / تسویه مشتری
- *   ۷) هزینه
- *   ۸) در نهایت: همان موتور فعلی فاکتور (رفتار پیش‌فرض دست‌نخورده)
+ *   ۳) ثبت فروش/سود دستی — پیش از سؤال، چون «امروز صد میلیون فروش داشتم» ثبت است نه پرسش
+ *   ۴) سؤال گزارشی — پیش از «بدهی»، چون «چند تا بدهکار دارم؟» / «چقدر سود داشتم» فقط سؤال است
+ *   ۵) ویرایش قیمت
+ *   ۶) افزودن محصول به فهرست کالاها
+ *   ۷) بدهی / طلبکاری / تسویه مشتری
+ *   ۸) هزینه
+ *   ۹) فاکتور فقط اگر کالا تطبیق شد یا جمله واقعاً دستور ثبت کالا باشد
+ *   ۱۰) وگرنه unknown با راهنما — نه «کالایی پیدا نشد»
  */
 export function parseAssistantCommand(text: string, context: AssistantContext): AssistantIntent {
   const raw = (text ?? "").trim();
@@ -1160,28 +1344,30 @@ export function parseAssistantCommand(text: string, context: AssistantContext): 
 
   if (RE_REMINDER.test(norm)) return parseReminder(raw, norm, context);
   if (RE_OPEN_INVOICE.test(norm)) return parseOpenInvoice(raw, norm, context);
+  if (looksLikeManualLedger(norm)) return parseManualLedger(raw, norm, context);
 
   const balance = lookupBalance(raw, norm, context.customers);
   if (balance) return balance;
 
-  const queryKind = detectQueryKind(norm);
-  if (queryKind) {
+  const query = detectQuery(norm);
+  if (query) {
     return {
       kind: "query",
       raw,
-      queryKind,
-      answer: buildQueryAnswer(queryKind, {
+      queryKind: query.kind,
+      answer: buildQueryAnswer(query, {
         products: context.products,
         invoices: context.invoices,
         customers: context.customers,
         expenses: context.expenses,
+        manualLedger: context.manualLedger,
         now: context.now,
       }),
     };
   }
 
   if (RE_PRICE_EDIT.test(norm)) return parseProductPriceEdit(raw, norm, context);
-  if (RE_PRODUCT_ADD.test(norm) && !RE_TO_INVOICE.test(norm)) return parseProductAdd(raw, norm);
+  if (looksLikeProductAdd(norm)) return parseProductAdd(raw, norm);
   if (
     RE_LEDGER.test(norm) ||
     RE_CREDITOR.test(norm) ||
@@ -1192,14 +1378,27 @@ export function parseAssistantCommand(text: string, context: AssistantContext): 
   }
   if (RE_EXPENSE.test(norm)) return parseExpense(raw, norm, context);
 
-  // پیش‌فرض: افزودن کالا به فاکتور — دقیقاً همان موتور صفحه‌ی /voice
   const result = parseVoiceText(raw, context.products);
-  if (result.items.length > 0) return { kind: "invoice_item", raw, result };
+  const anyCatalog = result.items.some((i) => i.candidates.length > 0);
+  const anyPricedCustom = result.items.some((i) => (i.unitPrice ?? 0) > 0);
+  if (anyCatalog || anyPricedCustom || looksLikeInvoiceCommand(norm)) {
+    return { kind: "invoice_item", raw, result };
+  }
+
+  if (looksLikeQuestion(norm)) {
+    return {
+      kind: "unknown",
+      raw,
+      reason:
+        "سؤال را شنیدم، ولی نوع گزارش را تشخیص ندادم. مثلاً بگویید «امروز چقدر سود داشتم»، «این ماه چقدر فروختم»، یا «چند تا بدهکار دارم».",
+    };
+  }
 
   return {
     kind: "unknown",
     raw,
-    reason: "متوجه نشدم. می‌توانید متن را ویرایش کنید و دوباره بفرستید.",
+    reason:
+      "متوجه نشدم. می‌توانید دستور ثبت بدهید (مثل «۲ تا نون»، «امروز صد میلیون فروش داشتم» یا «آقای … بدهکار است») یا سؤال بپرسید (مثل «امروز چقدر سود داشتم»).",
   };
 }
 

@@ -24,6 +24,7 @@ import { Route as RegisterRouteImport } from './routes/register'
 import { Route as QuickAddRouteImport } from './routes/quick-add'
 import { Route as PurchasesRouteImport } from './routes/purchases'
 import { Route as ProductsRouteImport } from './routes/products'
+import { Route as ProductionRouteImport } from './routes/production'
 import { Route as MenuQrRouteImport } from './routes/menu-qr'
 import { Route as MenuRouteImport } from './routes/menu'
 import { Route as LoginRouteImport } from './routes/login'
@@ -32,6 +33,7 @@ import { Route as InvoiceDesignRouteImport } from './routes/invoice-design'
 import { Route as InventoryRouteImport } from './routes/inventory'
 import { Route as HistoryRouteImport } from './routes/history'
 import { Route as GoldRouteImport } from './routes/gold'
+import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
 import { Route as ExpensesRouteImport } from './routes/expenses'
 import { Route as CustomersRouteImport } from './routes/customers'
 import { Route as BackupRouteImport } from './routes/backup'
@@ -115,6 +117,11 @@ const ProductsRoute = ProductsRouteImport.update({
   path: '/products',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ProductionRoute = ProductionRouteImport.update({
+  id: '/production',
+  path: '/production',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const MenuQrRoute = MenuQrRouteImport.update({
   id: '/menu-qr',
   path: '/menu-qr',
@@ -153,6 +160,11 @@ const HistoryRoute = HistoryRouteImport.update({
 const GoldRoute = GoldRouteImport.update({
   id: '/gold',
   path: '/gold',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ForgotPasswordRoute = ForgotPasswordRouteImport.update({
+  id: '/forgot-password',
+  path: '/forgot-password',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ExpensesRoute = ExpensesRouteImport.update({
@@ -197,6 +209,7 @@ export interface FileRoutesByFullPath {
   '/backup': typeof BackupRoute
   '/customers': typeof CustomersRoute
   '/expenses': typeof ExpensesRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/gold': typeof GoldRoute
   '/history': typeof HistoryRoute
   '/inventory': typeof InventoryRoute
@@ -205,6 +218,7 @@ export interface FileRoutesByFullPath {
   '/login': typeof LoginRoute
   '/menu': typeof MenuRoute
   '/menu-qr': typeof MenuQrRoute
+  '/production': typeof ProductionRoute
   '/products': typeof ProductsRoute
   '/purchases': typeof PurchasesRoute
   '/quick-add': typeof QuickAddRoute
@@ -229,6 +243,7 @@ export interface FileRoutesByTo {
   '/backup': typeof BackupRoute
   '/customers': typeof CustomersRoute
   '/expenses': typeof ExpensesRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/gold': typeof GoldRoute
   '/history': typeof HistoryRoute
   '/inventory': typeof InventoryRoute
@@ -237,6 +252,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/menu': typeof MenuRoute
   '/menu-qr': typeof MenuQrRoute
+  '/production': typeof ProductionRoute
   '/products': typeof ProductsRoute
   '/purchases': typeof PurchasesRoute
   '/quick-add': typeof QuickAddRoute
@@ -262,6 +278,7 @@ export interface FileRoutesById {
   '/backup': typeof BackupRoute
   '/customers': typeof CustomersRoute
   '/expenses': typeof ExpensesRoute
+  '/forgot-password': typeof ForgotPasswordRoute
   '/gold': typeof GoldRoute
   '/history': typeof HistoryRoute
   '/inventory': typeof InventoryRoute
@@ -270,6 +287,7 @@ export interface FileRoutesById {
   '/login': typeof LoginRoute
   '/menu': typeof MenuRoute
   '/menu-qr': typeof MenuQrRoute
+  '/production': typeof ProductionRoute
   '/products': typeof ProductsRoute
   '/purchases': typeof PurchasesRoute
   '/quick-add': typeof QuickAddRoute
@@ -296,6 +314,7 @@ export interface FileRouteTypes {
     | '/backup'
     | '/customers'
     | '/expenses'
+    | '/forgot-password'
     | '/gold'
     | '/history'
     | '/inventory'
@@ -304,6 +323,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/menu'
     | '/menu-qr'
+    | '/production'
     | '/products'
     | '/purchases'
     | '/quick-add'
@@ -328,6 +348,7 @@ export interface FileRouteTypes {
     | '/backup'
     | '/customers'
     | '/expenses'
+    | '/forgot-password'
     | '/gold'
     | '/history'
     | '/inventory'
@@ -336,6 +357,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/menu'
     | '/menu-qr'
+    | '/production'
     | '/products'
     | '/purchases'
     | '/quick-add'
@@ -360,6 +382,7 @@ export interface FileRouteTypes {
     | '/backup'
     | '/customers'
     | '/expenses'
+    | '/forgot-password'
     | '/gold'
     | '/history'
     | '/inventory'
@@ -368,6 +391,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/menu'
     | '/menu-qr'
+    | '/production'
     | '/products'
     | '/purchases'
     | '/quick-add'
@@ -393,6 +417,7 @@ export interface RootRouteChildren {
   BackupRoute: typeof BackupRoute
   CustomersRoute: typeof CustomersRoute
   ExpensesRoute: typeof ExpensesRoute
+  ForgotPasswordRoute: typeof ForgotPasswordRoute
   GoldRoute: typeof GoldRoute
   HistoryRoute: typeof HistoryRoute
   InventoryRoute: typeof InventoryRoute
@@ -401,6 +426,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   MenuRoute: typeof MenuRoute
   MenuQrRoute: typeof MenuQrRoute
+  ProductionRoute: typeof ProductionRoute
   ProductsRoute: typeof ProductsRoute
   PurchasesRoute: typeof PurchasesRoute
   QuickAddRoute: typeof QuickAddRoute
@@ -527,6 +553,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProductsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/production': {
+      id: '/production'
+      path: '/production'
+      fullPath: '/production'
+      preLoaderRoute: typeof ProductionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/menu-qr': {
       id: '/menu-qr'
       path: '/menu-qr'
@@ -581,6 +614,13 @@ declare module '@tanstack/react-router' {
       path: '/gold'
       fullPath: '/gold'
       preLoaderRoute: typeof GoldRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/forgot-password': {
+      id: '/forgot-password'
+      path: '/forgot-password'
+      fullPath: '/forgot-password'
+      preLoaderRoute: typeof ForgotPasswordRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/expenses': {
@@ -641,6 +681,7 @@ const rootRouteChildren: RootRouteChildren = {
   BackupRoute: BackupRoute,
   CustomersRoute: CustomersRoute,
   ExpensesRoute: ExpensesRoute,
+  ForgotPasswordRoute: ForgotPasswordRoute,
   GoldRoute: GoldRoute,
   HistoryRoute: HistoryRoute,
   InventoryRoute: InventoryRoute,
@@ -649,6 +690,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   MenuRoute: MenuRoute,
   MenuQrRoute: MenuQrRoute,
+  ProductionRoute: ProductionRoute,
   ProductsRoute: ProductsRoute,
   PurchasesRoute: PurchasesRoute,
   QuickAddRoute: QuickAddRoute,

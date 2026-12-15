@@ -331,7 +331,9 @@ export type Database = {
           customers: Json
           expenses: Json
           invoices: Json
+          manual_ledger: Json
           products: Json
+          production: Json
           purchases: Json
           reminders: Json
           settings: Json
@@ -347,7 +349,9 @@ export type Database = {
           customers?: Json
           expenses?: Json
           invoices?: Json
+          manual_ledger?: Json
           products?: Json
+          production?: Json
           purchases?: Json
           reminders?: Json
           settings?: Json
@@ -363,7 +367,9 @@ export type Database = {
           customers?: Json
           expenses?: Json
           invoices?: Json
+          manual_ledger?: Json
           products?: Json
+          production?: Json
           purchases?: Json
           reminders?: Json
           settings?: Json

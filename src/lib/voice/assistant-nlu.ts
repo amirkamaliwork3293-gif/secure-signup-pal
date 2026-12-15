@@ -65,6 +65,7 @@ export type CustomerCandidate = { customer: Customer; score: number };
 export type CustomerLedgerRole = "debtor" | "creditor" | "settle";
 
 export type AssistantIntent =
+  | { kind: "balance_lookup"; raw: string; ids: string[]; heading: string }
   | {
       kind: "customer_debt";
       raw: string;
@@ -1051,6 +1052,89 @@ function parseOpenInvoice(raw: string, norm: string, ctx: AssistantContext): Ass
   };
 }
 
+const balanceNoise = new Set(
+  `سلام لطفا میشه میتونی میخوام بدونم بهم ما پیش مشتری حسابش حسابو حسابم مانده مونده وضعیت جمع کل
+   نسیه چقدر چقد چقدره چقده چقدری چند چنده چندتومنه تومن تومنه تومان پول ریال هستش داریم چی چیه
+   بگو بده نشون نشان نمایش بیار بالا ببینم بررسی می خوام تونی هستم هستیم بهمون باید بدم بدهیم بگیرم یا نه
+   ازم ازمون نزد برام بفرما بگید بگی بگو ببین بفرمایید الان بمونه باقی هنوز چطوره چطوریه`.split(
+    /\s+/,
+  ),
+);
+
+function lookupBalance(raw: string, norm: string, customers: Customer[]): AssistantIntent | null {
+  const phrase = norm.replace(/[؟،؛.]/g, " ").trim();
+  if (!/حساب|بدهی|بدهکار|طلب|نسیه|تسویه|مونده|مانده/.test(phrase)) return null;
+  const creditors =
+    /طلبکار(?: ?ها|ان|ام|ا(?= |$))|به (?:کی|چه کسی|کیا|چه کسانی) بدهکارم|(?:^| )(?:کی|کیا|چه کسی|چه کسانی) (?:ازم |از من |از ما |ازمون )طلب|^(?:کی|کیا|چه کسی|چه کسانی) طلبکار/.test(
+      phrase,
+    );
+  const debtors =
+    /بدهکار(?: ?ها|ان|ام|ا(?= |$))|از (?:کی|چه کسی|کیا|چه کسانی) طلب|(?:^| )(?:کی|کیا|چه کسی|چه کسانی) (?:به من |بهم |به ما |بهمون )?بدهکار/.test(
+      phrase,
+    );
+  if ((creditors || debtors) && !/چند ?تا|تعداد|جمع|مجموع/.test(phrase)) {
+    const heading = creditors ? "طلبکاران از شما" : "بدهکاران به شما";
+    const ids = customers
+      .map((customer) => ({
+        id: customer.id,
+        amount: customerBalance(customer) * (creditors ? -1 : 1),
+      }))
+      .filter(({ amount }) => amount > 0)
+      .sort((left, right) => right.amount - left.amount)
+      .map(({ id }) => id);
+    return { kind: "balance_lookup", raw, ids, heading };
+  }
+  const question =
+    /چقد|چند|چیه|چطور|نشون بده|نشان بده|نمایش بده|بگو|بگی|بیار|ببینم|وضعیت|یا نه|تسویه شده$/.test(
+      phrase,
+    ) || /[?؟]/.test(raw);
+  if (
+    !question &&
+    (!/^(?:مانده |مونده )?حساب /.test(phrase) ||
+      /\d|تومان|تومن|پرداخت|تسویه|ثبت|اضافه|کرد|داد|بزن|کن/.test(phrase))
+  )
+    return null;
+  if (/چند ?تا بدهکار|تعداد بدهکار/.test(phrase)) return null;
+  const name = tokensOf(phrase)
+    .filter(
+      (word) =>
+        !HONORIFICS.has(word) &&
+        !DEBT_NOISE.has(word) &&
+        !balanceNoise.has(word) &&
+        !/^(بدهکار|طلبکار|بدهی|طلب|داره|دارد|دارم|پرداخت|تسویه|واریز)/.test(word),
+    )
+    .join(" ");
+  if (!name && detectQueryKind(norm)) return null;
+  if (!name)
+    return {
+      kind: "unknown",
+      raw,
+      reason: "نام مشتری را هم بگویید؛ مثلاً «حساب امیرحسین کمالی چقدره؟»",
+    };
+  const compact = name.replaceAll(" ", "");
+  const ids = customers
+    .filter((customer) => {
+      const parts = tokensOf(normalizeFa(customerFullName(customer)));
+      return parts.some((_, start) => {
+        let candidate = "";
+        for (const part of parts.slice(start)) {
+          candidate += part;
+          if (candidate === compact) return true;
+          if (!compact.startsWith(candidate)) break;
+        }
+        return false;
+      });
+    })
+    .map(({ id }) => id);
+  if (!ids.length)
+    return {
+      kind: "unknown",
+      raw,
+      reason: `مشتری‌ای با نام «${name}» پیدا نشد. نام یا نام خانوادگی را بررسی کنید.`,
+    };
+  return { kind: "balance_lookup", raw, ids, heading: "حساب کدام مشتری را می‌خواهید؟" };
+}
+
 function detectQueryKind(norm: string): QueryKind | null {
   for (const q of QUERY_PATTERNS) if (q.re.test(norm)) return q.kind;
   return null;
@@ -1076,6 +1160,9 @@ export function parseAssistantCommand(text: string, context: AssistantContext): 
 
   if (RE_REMINDER.test(norm)) return parseReminder(raw, norm, context);
   if (RE_OPEN_INVOICE.test(norm)) return parseOpenInvoice(raw, norm, context);
+
+  const balance = lookupBalance(raw, norm, context.customers);
+  if (balance) return balance;
 
   const queryKind = detectQueryKind(norm);
   if (queryKind) {

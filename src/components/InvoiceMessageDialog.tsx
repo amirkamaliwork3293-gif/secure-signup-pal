@@ -16,10 +16,12 @@ const inputCls =
 export function InvoiceMessageDialog({
   defaultText,
   defaultPhone,
+  inlineTitle,
   onClose,
 }: {
   defaultText: string;
   defaultPhone?: string;
+  inlineTitle?: string;
   onClose: () => void;
 }) {
   const [text, setText] = useState(defaultText);
@@ -59,72 +61,84 @@ export function InvoiceMessageDialog({
 
   if (typeof document === "undefined") return null;
 
+  const content = (
+    <div
+      className={
+        inlineTitle
+          ? "mt-3 border-t pt-3"
+          : "max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-background p-4 shadow-2xl sm:rounded-3xl"
+      }
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="flex items-center gap-2 text-base font-bold">
+          <Send className="h-4 w-4 text-primary" />
+          {inlineTitle ?? "ارسال متن فاکتور برای مشتری"}
+        </h2>
+        <button
+          aria-label="بستن پیام"
+          onClick={onClose}
+          className="rounded-lg p-1 text-muted-foreground hover:bg-accent"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <label className="mb-1.5 block text-xs font-medium text-muted-foreground">شماره مشتری</label>
+      <input
+        value={phone}
+        onChange={(e) => setPhone(e.target.value)}
+        placeholder="مثلاً: 09121234567"
+        dir="ltr"
+        className={`${inputCls} mb-3`}
+      />
+
+      <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+        متن پیام (می‌توانید دلخواه ویرایش کنید)
+      </label>
+      <textarea
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        className={`${inputCls} min-h-[180px] leading-6`}
+      />
+
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={sendWhatsapp}
+          disabled={!canSend}
+          className="flex items-center justify-center gap-1.5 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-50"
+        >
+          <MessageCircle className="h-4 w-4" />
+          واتساپ
+        </button>
+        <button
+          type="button"
+          onClick={sendSms}
+          disabled={!canSend || !phone.trim()}
+          className="flex items-center justify-center gap-1.5 rounded-xl border border-border py-2.5 text-sm font-medium disabled:opacity-50"
+        >
+          <Send className="h-4 w-4" />
+          پیامک
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={copy}
+        className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-border py-2.5 text-sm"
+      >
+        <Copy className="h-4 w-4" />
+        {copied ? "کپی شد ✅" : "کپی متن"}
+      </button>
+    </div>
+  );
+  if (inlineTitle) return content;
   return createPortal(
     <div
       className="fixed inset-0 z-[100] flex items-end justify-center bg-black/50 p-2 sm:items-center"
       onClick={onClose}
     >
-      <div
-        className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-background p-4 shadow-2xl sm:rounded-3xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="flex items-center gap-2 text-base font-bold">
-            <Send className="h-4 w-4 text-primary" />
-            ارسال متن فاکتور برای مشتری
-          </h2>
-          <button onClick={onClose} className="rounded-lg p-1 text-muted-foreground hover:bg-accent">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <label className="mb-1.5 block text-xs font-medium text-muted-foreground">شماره مشتری</label>
-        <input
-          value={phone}
-          onChange={(e) => setPhone(e.target.value)}
-          placeholder="مثلاً: 09121234567"
-          dir="ltr"
-          className={`${inputCls} mb-3`}
-        />
-
-        <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-          متن پیام (می‌توانید دلخواه ویرایش کنید)
-        </label>
-        <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          className={`${inputCls} min-h-[180px] leading-6`}
-        />
-
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={sendWhatsapp}
-            disabled={!canSend}
-            className="flex items-center justify-center gap-1.5 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-50"
-          >
-            <MessageCircle className="h-4 w-4" />
-            واتساپ
-          </button>
-          <button
-            type="button"
-            onClick={sendSms}
-            disabled={!canSend || !phone.trim()}
-            className="flex items-center justify-center gap-1.5 rounded-xl border border-border py-2.5 text-sm font-medium disabled:opacity-50"
-          >
-            <Send className="h-4 w-4" />
-            پیامک
-          </button>
-        </div>
-        <button
-          type="button"
-          onClick={copy}
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-border py-2.5 text-sm"
-        >
-          <Copy className="h-4 w-4" />
-          {copied ? "کپی شد ✅" : "کپی متن"}
-        </button>
-      </div>
+      {content}
     </div>,
     document.body,
   );

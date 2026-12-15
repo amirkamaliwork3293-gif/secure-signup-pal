@@ -13,6 +13,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
+import { InvoiceMessageDialog } from "@/components/InvoiceMessageDialog";
 import {
   Drawer,
   DrawerContent,
@@ -26,6 +27,7 @@ import {
   CheckCircle2,
   HelpCircle,
   Keyboard,
+  MessageCircle,
   Mic,
   MicOff,
   Pencil,
@@ -92,7 +94,111 @@ type Card = {
   title: string;
   detail?: string;
   choose?: ChoosePayload;
+  balanceIds?: string[];
 };
+
+function BalanceResult({
+  ids,
+  customers,
+  heading,
+}: {
+  ids: string[];
+  customers: Customer[];
+  heading: string;
+}) {
+  const [selected, setSelected] = useState(ids.length === 1 ? ids[0] : null);
+  const [compose, setCompose] = useState(false);
+  const customer = customers.find((entry) => entry.id === selected);
+  if (!selected) {
+    const byId = new Map(customers.map((entry) => [entry.id, entry]));
+    return (
+      <div className="space-y-2 text-sm">
+        <div className="font-semibold">
+          {heading} · {formatNumber(ids.length)} نفر
+        </div>
+        {!ids.length && <p>موردی پیدا نشد.</p>}
+        <div className="max-h-60 space-y-1 overflow-y-auto" data-vaul-no-drag="">
+          {ids.map((id) => {
+            const entry = byId.get(id);
+            if (!entry) return null;
+            return (
+              <button
+                key={id}
+                onClick={() => setSelected(id)}
+                className="flex w-full items-center justify-between gap-2 rounded-xl bg-muted/60 p-3 text-right hover:bg-accent"
+              >
+                <span>
+                  {customerFullName(entry)}
+                  <bdi className="block text-xs text-muted-foreground">{entry.phone}</bdi>
+                </span>
+                <span>{formatToman(Math.abs(customerBalance(entry)))}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+  if (!customer) return <p>این مشتری دیگر در فهرست نیست.</p>;
+  const balance = customerBalance(customer);
+  const amount = formatToman(Math.abs(balance));
+  const name = customerFullName(customer);
+  const status =
+    balance > 0 ? "بدهی مشتری به شما" : balance < 0 ? "طلب مشتری از شما" : "حساب تسویه است";
+  const shop = settings.get().shopName || "فروشگاه ما";
+  const message =
+    balance > 0
+      ? `سلام ${name} عزیز، وقت بخیر.\nمانده بدهی شما به ${shop} ${amount} است. لطفاً در اولین فرصت برای تسویه اقدام کنید. اگر پرداخت کرده‌اید، لطفاً اطلاع دهید. سپاسگزاریم.`
+      : `سلام ${name} عزیز، وقت بخیر.\nطبق حساب‌های ${shop}، مبلغ ${amount} از ما طلب دارید. لطفاً برای هماهنگی تسویه با ما در تماس باشید. با سپاس.`;
+  return (
+    <div className="space-y-3 text-sm">
+      <div className="flex items-center justify-between gap-2">
+        <div className="font-bold">
+          {name}
+          <bdi className="block text-xs font-normal text-muted-foreground">{customer.phone}</bdi>
+        </div>
+        {ids.length > 1 && (
+          <button
+            className="text-xs text-primary"
+            onClick={() => {
+              setSelected(null);
+              setCompose(false);
+            }}
+          >
+            بازگشت به فهرست
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-primary/10 p-3 text-primary">
+        <span>{status}</span>
+        <strong className="text-base">{amount}</strong>
+        <button
+          aria-label="خواندن مانده حساب"
+          onClick={() => speak(`${name}، ${status}، ${amount}`)}
+        >
+          <Volume2 className="h-4 w-4" />
+        </button>
+      </div>
+      {balance !== 0 &&
+        (compose ? (
+          <InvoiceMessageDialog
+            key={`${customer.id}:${balance}:${customer.phone}:${name}:${shop}`}
+            inlineTitle="پیش‌نمایش پیام"
+            defaultPhone={customer.phone ?? ""}
+            defaultText={message}
+            onClose={() => setCompose(false)}
+          />
+        ) : (
+          <button
+            onClick={() => setCompose(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-primary py-2.5 font-semibold text-primary-foreground"
+          >
+            <MessageCircle className="h-4 w-4" /> ارسال پیام به مشتری
+          </button>
+        ))}
+    </div>
+  );
+}
 
 function vibrate(ms: number) {
   if (typeof navigator !== "undefined" && "vibrate" in navigator) navigator.vibrate?.(ms);
@@ -627,6 +733,10 @@ export function SmartAssistant() {
         ];
       }
 
+      case "balance_lookup":
+        return [
+          { key: newKey(), heard, status: "answer", title: intent.heading, balanceIds: intent.ids },
+        ];
       case "query":
         return [{ key: newKey(), heard, status: "answer", title: intent.answer }];
 
@@ -842,9 +952,10 @@ export function SmartAssistant() {
               دستیار هوشمند
             </DrawerTitle>
             <DrawerDescription className="text-xs">
-              یک دستور بگویید — مثلاً «۱۵۰ عدد پیراهن با قیمت ۲۰۰ هزار تومان اضافه شود»، «آقای
-              شهریاری طلبکار است»، «خانم کمالی ۲۵۰ هزار تومان را تسویه کرد»، «فاکتور آقای کمالی را
-              باز کن» یا «یادآوری پرداخت بدهی ساعت ۱۳:۳۰ تاریخ ۴ تیر ۱۴۰۵».
+              مثلاً بپرسید «حساب امیرحسین کمالی چقدره؟» یا «کیا بهم بدهکارن؟» یا بگویید «۱۵۰ عدد
+              پیراهن با قیمت ۲۰۰ هزار تومان اضافه شود»، «آقای شهریاری طلبکار است»، «خانم کمالی ۲۵۰
+              هزار تومان را تسویه کرد»، «فاکتور آقای کمالی را باز کن» یا «یادآوری پرداخت بدهی ساعت
+              ۱۳:۳۰ تاریخ ۴ تیر ۱۴۰۵».
             </DrawerDescription>
           </DrawerHeader>
 
@@ -964,7 +1075,14 @@ export function SmartAssistant() {
                     </div>
                   )}
 
-                  {card.status === "answer" && (
+                  {card.balanceIds && (
+                    <BalanceResult
+                      ids={card.balanceIds}
+                      customers={allCustomers}
+                      heading={card.title}
+                    />
+                  )}
+                  {card.status === "answer" && !card.balanceIds && (
                     <div className="flex items-start gap-2 text-sm">
                       <BarChart3 className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                       <div className="flex-1">

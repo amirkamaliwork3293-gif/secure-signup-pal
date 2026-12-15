@@ -5,8 +5,10 @@ import { jsPDF } from "jspdf";
 import { AuthGuard } from "@/components/AuthGuard";
 import { Layout } from "@/components/Layout";
 import { useAuth } from "@/lib/AuthContext";
+import { authUserId } from "@/lib/subscription-access";
 import { settings } from "@/lib/store";
 import { printHtml, savePdf, saveBase64File } from "@/lib/print";
+import { escapeHtml } from "@/lib/html-escape";
 import { QrCode, Printer, Download, ArrowLeft, Loader2 } from "lucide-react";
 
 export const Route = createFileRoute("/menu-qr")({
@@ -20,7 +22,7 @@ export const Route = createFileRoute("/menu-qr")({
 
 function QrPage() {
   const { state } = useAuth();
-  const userId = state.status === "authenticated" ? state.session.user.id : "";
+  const userId = authUserId(state) ?? "";
   const [appSettings] = settings.useAll();
   const shopName = appSettings.shopName || "کمالی";
   const [sizeCm, setSizeCm] = useState(6);
@@ -50,7 +52,7 @@ function QrPage() {
   const buildHtml = () => {
     const sizeMm = sizeCm * 10;
     return `<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8" />
-      <title>${shopName} — QR منو</title>
+      <title>${escapeHtml(shopName)} — QR منو</title>
       <style>
         @page { size: auto; margin: 10mm; }
         body { font-family: Tahoma, sans-serif; text-align: center; }
@@ -60,8 +62,8 @@ function QrPage() {
         img { width: ${sizeMm}mm; height: ${sizeMm}mm; image-rendering: pixelated; }
       </style></head>
       <body><div class="card">
-        <div class="name">${shopName}</div>
-        <img src="${dataUrl}" alt="QR" />
+        <div class="name">${escapeHtml(shopName)}</div>
+        <img src="${escapeHtml(dataUrl)}" alt="QR" />
         <div class="hint">برای دیدن منو، این کد را اسکن کنید</div>
       </div></body></html>`;
   };

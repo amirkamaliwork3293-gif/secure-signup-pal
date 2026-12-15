@@ -3,7 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { Layout } from "@/components/Layout";
 import {
-  products, invoice, formatToman, formatNumber, formatJalaliDate, type Product,
+  products, invoice, formatToman, formatNumber, formatJalaliDate, productTracksStock, stockStatus, type Product,
 } from "@/lib/store";
 import { productStats, inventoryValue } from "@/lib/analytics";
 import { Boxes, AlertTriangle, CalendarClock, TrendingUp, Ban, Search } from "lucide-react";
@@ -51,26 +51,28 @@ function InventoryPageInner() {
   const [q, setQ] = useState("");
   const [sortBy, setSortBy] = useState<SortBy>("default");
 
-  const value = useMemo(() => inventoryValue(list), [list]);
+  const stocked = useMemo(() => list.filter((p) => productTracksStock(p)), [list]);
+  const value = useMemo(() => inventoryValue(stocked), [stocked]);
   const stats = useMemo(() => productStats(history, list), [history, list]);
   const soldQty = useMemo(() => new Map(stats.map((s) => [s.productId, s.qty])), [stats]);
   const statMap = useMemo(() => new Map(stats.map((s) => [s.productId, s])), [stats]);
 
   const low = useMemo(
-    () => list.filter((p) => p.stock <= (p.lowStockThreshold ?? 3)),
-    [list],
+    // همان قاعدهٔ صفحهٔ «محصولات» (stockStatus) تا دو صفحه یک عدد نشان بدهند
+    () => stocked.filter((p) => stockStatus(p) !== "ok"),
+    [stocked],
   );
   const nearExpiry = useMemo(
-    () => list.filter((p) => p.expiryAt && p.expiryAt - Date.now() < 30 * DAY).sort((a, b) => (a.expiryAt! - b.expiryAt!)),
-    [list],
+    () => stocked.filter((p) => p.expiryAt && p.expiryAt - Date.now() < 30 * DAY).sort((a, b) => (a.expiryAt! - b.expiryAt!)),
+    [stocked],
   );
-  const dead = useMemo(() => list.filter((p) => !soldQty.get(p.id)), [list, soldQty]);
+  const dead = useMemo(() => stocked.filter((p) => !soldQty.get(p.id)), [stocked, soldQty]);
   const top = useMemo(
-    () => [...list].sort((a, b) => (soldQty.get(b.id) ?? 0) - (soldQty.get(a.id) ?? 0)).slice(0, 20),
-    [list, soldQty],
+    () => [...stocked].sort((a, b) => (soldQty.get(b.id) ?? 0) - (soldQty.get(a.id) ?? 0)).slice(0, 20),
+    [stocked, soldQty],
   );
 
-  const base = tab === "low" ? low : tab === "expiry" ? nearExpiry : tab === "dead" ? dead : tab === "top" ? top : list;
+  const base = tab === "low" ? low : tab === "expiry" ? nearExpiry : tab === "dead" ? dead : tab === "top" ? top : stocked;
   const shown = useMemo(() => {
     const s = q.trim();
     const arr = s
@@ -91,7 +93,7 @@ function InventoryPageInner() {
   }, [base, q, sortBy, statMap]);
 
   const count: Record<Tab, number> = {
-    all: list.length, low: low.length, expiry: nearExpiry.length, dead: dead.length, top: top.length,
+    all: stocked.length, low: low.length, expiry: nearExpiry.length, dead: dead.length, top: top.length,
   };
 
   return (
@@ -104,7 +106,7 @@ function InventoryPageInner() {
         <Card label="ارزش خرید موجودی" value={formatToman(value.cost)} />
         <Card label="ارزش فروش موجودی" value={formatToman(value.sale)} tone="primary" />
         <Card label="سود بالقوه انبار" value={formatToman(value.potentialProfit)} tone="good" />
-        <Card label="مجموع موجودی" value={`${formatNumber(value.units)} واحد`} />
+        <Card label="مجموع موجودی" value={totalStockLabel(stocked, value.units)} />
       </div>
 
       <div className="mb-3 flex gap-1.5 overflow-x-auto pb-1">
@@ -171,8 +173,7 @@ function InventoryPageInner() {
 }
 
 function Row({ p, sold, revenue, profit }: { p: Product; sold: number; revenue: number; profit: number | null }) {
-  const lowLimit = p.lowStockThreshold ?? 3;
-  const isLow = p.stock <= lowLimit;
+  const isLow = stockStatus(p) !== "ok";
   const expDays = p.expiryAt ? Math.ceil((p.expiryAt - Date.now()) / DAY) : null;
   const unit = p.unit || "عدد";
   return (
@@ -221,6 +222,13 @@ function Row({ p, sold, revenue, profit }: { p: Product; sold: number; revenue: 
       </div>
     </li>
   );
+}
+
+/** جمع موجودی فقط وقتی معنا دارد که همه یک واحد داشته باشند (کیلو + عدد جمع‌پذیر نیست) */
+function totalStockLabel(list: Product[], units: number): string {
+  const unitSet = new Set(list.map((p) => p.unit || "عدد"));
+  if (unitSet.size <= 1) return `${formatNumber(units)} ${[...unitSet][0] ?? "عدد"}`;
+  return `${formatNumber(list.length)} قلم کالا`;
 }
 
 function Card({ label, value, tone }: { label: string; value: string; tone?: "primary" | "good" }) {

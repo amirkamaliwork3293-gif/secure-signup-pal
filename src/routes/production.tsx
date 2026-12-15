@@ -1,4 +1,5 @@
 import { AuthGuard } from "@/components/AuthGuard";
+import { RequireActiveSubscription } from "@/components/RequireActiveSubscription";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { Layout } from "@/components/Layout";
@@ -12,6 +13,7 @@ import {
   getUnitDefs,
   addUnitDef,
   COUNT_UNIT,
+  productTracksStock,
   type Product,
 } from "@/lib/store";
 import {
@@ -37,7 +39,9 @@ export const Route = createFileRoute("/production")({
   }),
   component: () => (
     <AuthGuard>
-      <ProductionPage />
+      <RequireActiveSubscription feature="تولید">
+        <ProductionPage />
+      </RequireActiveSubscription>
     </AuthGuard>
   ),
 });
@@ -465,6 +469,7 @@ function ReportsTab({ list, events }: { list: Product[]; events: ProductionEvent
   const lowIngredients = list.filter((p) => {
     const usedAsIng = consumed.some((c) => c.productId === p.id);
     if (!usedAsIng) return false;
+    if (!productTracksStock(p)) return false;
     const s = p.stock || 0;
     return s <= (p.lowStockThreshold ?? 5);
   });

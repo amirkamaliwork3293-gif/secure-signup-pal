@@ -1,16 +1,15 @@
 import { AuthGuard } from "@/components/AuthGuard";
+import { RequireActiveSubscription } from "@/components/RequireActiveSubscription";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Layout } from "@/components/Layout";
 import {
   products,
   invoice,
-  addProductToInvoiceQty,
+  tryAddProductToInvoiceQty,
   addCustomInvoiceLine,
   formatToman,
   formatNumber,
-  stockStatus,
-  inventoryTrackingEnabled,
   isWeightUnit,
   customers,
   customerFullName,
@@ -19,6 +18,7 @@ import {
   type Invoice,
   type Customer,
   type CustomerInfo,
+  type StockAddResult,
 } from "@/lib/store";
 import { invoiceTotals, lineTotal } from "@/lib/invoice-math";
 import { parseVoiceText, type ParsedItem, type ParsedCandidate } from "@/lib/voice/persian-nlu";
@@ -29,9 +29,10 @@ import {
   type VoiceCustomerHit,
 } from "@/lib/voice/invoice-customer";
 import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
-import { createRecognizer, type Recognizer, type SpeechEngine } from "@/lib/voice/speech";
+import { createDictationRecognizer, type SpeechEngine } from "@/lib/voice/speech";
 import { parseVoiceInvoiceLLM } from "@/lib/api/voice.functions";
 import { InvoicePreviewModal } from "@/components/InvoicePreviewModal";
+import { VoiceProductChoices } from "@/components/VoiceProductChoices";
 import {
   Mic,
   MicOff,
@@ -70,6 +71,7 @@ type ResolvedItem = {
   status: "added" | "choose" | "unknown" | "out";
   needsUnitConfirm?: boolean;
   unitPrice?: number;
+  stockMessage?: string;
 };
 
 function vibrate(ms: number) {
@@ -77,10 +79,9 @@ function vibrate(ms: number) {
 }
 
 function VoicePageInner() {
-  const [allProducts] = products.useAll();
   const [allCustomers] = customers.useAll();
   const [inv, setInv] = invoice.useCurrent();
-  const recognizerRef = useRef<Recognizer | null>(null);
+  const recognizerRef = useRef<ReturnType<typeof createDictationRecognizer> | null>(null);
   const [engine, setEngine] = useState<SpeechEngine>("none");
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
@@ -97,7 +98,7 @@ function VoicePageInner() {
   const [capInfo, setCapInfo] = useState<{ native: boolean; plugins: string[] } | null>(null);
 
   useEffect(() => {
-    const rec = createRecognizer();
+    const rec = createDictationRecognizer();
     recognizerRef.current = rec;
     setEngine(rec.engine);
     if (rec.engine === "none") setManualMode(true);
@@ -128,18 +129,22 @@ function VoicePageInner() {
     }
 
     return () => {
-      void rec.stop();
+      recognizerRef.current = null;
+      void rec.cancel();
     };
   }, []);
 
   // افزودن یک آیتم مشخص به فاکتور جاری (با بررسی موجودی)
-  const addToInvoice = (product: Product, quantity: number, unitPrice?: number): "ok" | "out" => {
-    if (inventoryTrackingEnabled() && stockStatus(product) === "out") return "out";
+  const addToInvoice = (product: Product, quantity: number, unitPrice?: number): StockAddResult => {
     const current = invoice.getCurrent();
-    const next = addProductToInvoiceQty(current, product, quantity, { unitPrice });
-    invoice.save(next);
-    vibrate(40);
-    return "ok";
+    const { invoice: next, result } = tryAddProductToInvoiceQty(current, product, quantity, {
+      unitPrice,
+    });
+    if (result.ok) {
+      invoice.save(next);
+      vibrate(40);
+    }
+    return result;
   };
 
   const addCustomLine = (item: ParsedItem) => {
@@ -229,7 +234,9 @@ function VoicePageInner() {
   };
 
   const removeDraftLine = (productId: string) => {
-    setInv((prev) => recalc({ ...prev, items: prev.items.filter((i) => i.productId !== productId) }));
+    setInv((prev) =>
+      recalc({ ...prev, items: prev.items.filter((i) => i.productId !== productId) }),
+    );
   };
 
   const saveDraftCustomer = (next: CustomerInfo) => {
@@ -262,7 +269,11 @@ function VoicePageInner() {
     }
     if (item.confidence === "high") {
       const res = addToInvoice(item.candidates[0].product, item.quantity, item.unitPrice);
-      return { ...base, status: res === "out" ? "out" : "added" };
+      return {
+        ...base,
+        status: res.ok ? "added" : "out",
+        stockMessage: res.message || undefined,
+      };
     }
     return { ...base, status: "choose" };
   };
@@ -274,6 +285,8 @@ function VoicePageInner() {
     setTranscript(trimmed);
 
     try {
+      const currentInvoiceId = invoice.getCurrent().id;
+      const allProducts = products.getAll();
       const parsed = parseVoiceText(trimmed, allProducts);
       applyMeta(parsed.customerName, parsed.customerPhone, parsed.paymentMethod);
 
@@ -289,6 +302,7 @@ function VoicePageInner() {
           const llm = await parseVoiceInvoiceLLM({
             data: { transcript: trimmed, productNames: allProducts.map((p) => p.name) },
           });
+          if (!recognizerRef.current || invoice.getCurrent().id !== currentInvoiceId) return;
           if (llm.available && llm.items.length > 0) {
             applyMeta(llm.customerName, parsed.customerPhone, llm.paymentMethod);
             // هر آیتم LLM را با همان منطق محلی روی محصول پیشنهادی تطبیق و افزوده می‌کنیم
@@ -318,38 +332,43 @@ function VoicePageInner() {
       // اگر بعد از تلاش محلی و LLM چیزی استخراج نشد، یک سطر «پیدا نشد» نشان بده
       // (مگر این‌که فقط نام/تلفن مشتری گفته شده باشد)
       if (resolved.length === 0 && !(parsed.customerName || parsed.customerPhone)) {
-        resolved = [{
-          key: Math.random().toString(36).slice(2),
-          rawClause: trimmed,
-          productPhrase: trimmed,
-          quantity: 1,
-          unit: "عدد",
-          candidates: [],
-          status: "unknown",
-        }];
+        resolved = [
+          {
+            key: Math.random().toString(36).slice(2),
+            rawClause: trimmed,
+            productPhrase: trimmed,
+            quantity: 1,
+            unit: "عدد",
+            candidates: [],
+            status: "unknown",
+          },
+        ];
       }
 
-      setResults(resolved);
+      setResults(previous => [...resolved, ...previous]);
     } catch (e) {
       console.error(e);
       setError("در تحلیل گفتار خطایی رخ داد. لطفاً دوباره بگویید یا متن را دستی وارد کنید.");
     }
   };
 
+  const commands = useRef(Promise.resolve());
   const startListening = async () => {
     const rec = recognizerRef.current;
     if (!rec) return;
     setError(null);
     setNotice(null);
-    setResults([]);
     setCustomerChoices([]);
     setTranscript("");
     setListening(true);
     await rec.start({
       onPartial: (t) => setTranscript(t),
       onResult: (t) => {
-        setListening(false);
-        void processTranscript(t);
+        commands.current = commands.current.then(() => {
+          if (recognizerRef.current === rec) return processTranscript(t);
+        }).catch(() => {
+          setError("پردازش دستور انجام نشد.");
+        });
       },
       onError: (msg) => {
         setListening(false);
@@ -367,7 +386,6 @@ function VoicePageInner() {
   };
 
   const stopListening = async () => {
-    setListening(false);
     await recognizerRef.current?.stop();
   };
 
@@ -381,9 +399,10 @@ function VoicePageInner() {
         x.key === item.key
           ? {
               ...x,
-              status: res === "out" ? "out" : "added",
+              status: res.ok ? "added" : "out",
               quantity: qty,
               unit: product.unit ?? item.unit,
+              stockMessage: res.message || undefined,
             }
           : x,
       ),
@@ -410,8 +429,8 @@ function VoicePageInner() {
         ثبت صوتی فاکتور
       </h1>
       <p className="mb-4 text-sm text-muted-foreground">
-        کالا را بگویید — مثلاً «دو تا تیشرت و سه تا شلوار». اگر کالا در فهرست نباشد هم می‌توانید
-        با قیمت ثبت کنید. ثبت نهایی در بخش فاکتور است.
+        کالا را بگویید — مثلاً «دو تا تیشرت و سه تا شلوار». اگر کالا در فهرست نباشد هم می‌توانید با
+        قیمت ثبت کنید. ثبت نهایی در بخش فاکتور است.
       </p>
 
       {/* دکمه میکروفون */}
@@ -428,11 +447,15 @@ function VoicePageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… دوباره بزنید تا متوقف شود" : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… پس از هر دستور کمی مکث کنید. برای پایان بزنید." : "برای صحبت بزنید"}
           </div>
           <button
             type="button"
-            onClick={() => setManualMode(true)}
+            onClick={() => {
+              void recognizerRef.current?.cancel();
+              setListening(false);
+              setManualMode(true);
+            }}
             className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
           >
             <Keyboard className="h-3.5 w-3.5" />
@@ -528,7 +551,8 @@ function VoicePageInner() {
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
                 <div className="flex-1">
                   <div className="font-semibold">
-                    اتمام موجودی: {item.candidates[0]?.product.name ?? item.productPhrase}
+                    {item.stockMessage ||
+                      `اتمام موجودی: ${item.candidates[0]?.product.name ?? item.productPhrase}`}
                   </div>
                   <button
                     onClick={() => discardItem(item.key)}
@@ -666,6 +690,9 @@ function AddedRow({ item }: { item: ResolvedItem }) {
           {unitLabel(item, p)}
           {(item.unitPrice || p) && <> · {formatToman(item.unitPrice ?? p!.price)}</>}
         </div>
+        {item.stockMessage && (
+          <div className="mt-1 text-xs text-amber-700 dark:text-amber-300">{item.stockMessage}</div>
+        )}
       </div>
     </div>
   );
@@ -691,26 +718,19 @@ function ChooseRow({
           </span>
         )}
       </div>
-      <div className="flex flex-wrap gap-2">
-        {item.candidates.map((c) => (
+      <VoiceProductChoices
+        candidates={item.candidates}
+        onPick={onPick}
+        trailing={
           <button
-            key={c.product.id}
-            onClick={() => onPick(c.product)}
-            className="rounded-xl border border-border bg-background px-3 py-2 text-sm hover:bg-accent"
+            type="button"
+            onClick={onDiscard}
+            className="rounded-xl border border-dashed border-border px-3 py-2 text-sm text-muted-foreground"
           >
-            {c.product.name}
-            <span className="mr-1 text-xs text-muted-foreground">
-              {formatToman(c.product.price)}
-            </span>
+            نادیده بگیر
           </button>
-        ))}
-        <button
-          onClick={onDiscard}
-          className="rounded-xl border border-dashed border-border px-3 py-2 text-sm text-muted-foreground"
-        >
-          نادیده بگیر
-        </button>
-      </div>
+        }
+      />
     </div>
   );
 }
@@ -770,10 +790,10 @@ function VoiceDraftPreview({
   const cust = inv.customer ?? {};
   const matches =
     q.trim().length > 0
-      ? filterAndRankSearch(customerList, q, (c) => [...personNameSearchFields(c), c.phone ?? ""]).slice(
-          0,
-          6,
-        )
+      ? filterAndRankSearch(customerList, q, (c) => [
+          ...personNameSearchFields(c),
+          c.phone ?? "",
+        ]).slice(0, 6)
       : [];
 
   return (
@@ -976,7 +996,9 @@ function VoiceDraftPreview({
             )}
           </div>
         ) : (
-          <p className="text-xs text-muted-foreground">مشتری گفته نشده — می‌توانید دستی وارد کنید.</p>
+          <p className="text-xs text-muted-foreground">
+            مشتری گفته نشده — می‌توانید دستی وارد کنید.
+          </p>
         )}
       </div>
 
@@ -995,7 +1017,9 @@ function VoiceDraftPreview({
 function VoicePage() {
   return (
     <AuthGuard>
-      <VoicePageInner />
+      <RequireActiveSubscription feature="ثبت صوتی">
+        <VoicePageInner />
+      </RequireActiveSubscription>
     </AuthGuard>
   );
 }

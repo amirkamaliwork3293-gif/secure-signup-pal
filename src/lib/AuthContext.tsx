@@ -4,12 +4,35 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase, type UserProfile } from "@/lib/supabase";
-import { setStorageScope, hydrateFromCloud, stopCloudSync } from "@/lib/store";
+import {
+  setStorageScope,
+  hydrateFromCloud,
+  stopCloudSync,
+  beginUserScope,
+  flushPendingCloudWrites,
+} from "@/lib/store";
+import { isCapacitor } from "@/lib/isWebView";
+import { isCapacitorOfflineReadOnly } from "@/lib/online-status";
+import { clearUserOfflineCache } from "@/lib/offline-cache";
+import { ONLINE_CONFIRMED_EVENT } from "@/lib/online-status-core";
+import {
+  classifyUserAccess,
+  clearStaySignedIn,
+  hasStoredAuthSession,
+  pickProfileForSession,
+  readStaySignedIn,
+  shouldKeepExistingSession,
+  shouldRestoreDeviceSession,
+  shouldSyncOnAuthEvent,
+  writeStaySignedIn,
+} from "@/lib/auth-session";
+import { keepLiveAdminRole } from "@/lib/account-isolation";
 
 type AuthState =
   | { status: "loading" }
   | { status: "unauthenticated" }
-  | { status: "expired"; username: string; profile: UserProfile }
+  | { status: "expired"; username: string; profile: UserProfile; session: Session }
+  | { status: "offline-cached"; username: string; profile: UserProfile; userId: string }
   | { status: "pending"; username: string }
   | { status: "rejected"; username: string }
   | { status: "authenticated"; session: Session; profile: UserProfile; isAdmin: boolean };
@@ -18,9 +41,23 @@ type AuthContextValue = {
   state: AuthState;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  /**
+   * نشست سرور این دستگاه باطل شده و فقط با ورود دوباره برمی‌گردد. تا آن موقع برنامه با
+   * دادهٔ روی دستگاه کار می‌کند ولی هیچ چیز همگام نمی‌شود.
+   */
+  needsSignIn: boolean;
+  /** رفتن به صفحهٔ ورود بدون پاک شدن دادهٔ (حتی ذخیره‌نشدهٔ) روی این دستگاه */
+  signInAgain: () => void;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+const UNSYNCED_SIGN_OUT_MESSAGE =
+  "بعضی از تغییرات شما هنوز روی سرور ذخیره نشده‌اند (احتمالاً اینترنت قطع است).\n\n" +
+  "اگر الان خارج شوید، این تغییرات روی همین دستگاه می‌مانند و دفعهٔ بعد که با همین حساب " +
+  "وارد شوید ذخیره می‌شوند؛ ولی تا آن موقع روی دستگاه‌های دیگر دیده نمی‌شوند.\n\n" +
+  "برای اطمینان: «انصراف» را بزنید، اینترنت را وصل کنید و چند ثانیه بعد دوباره خارج شوید.\n\n" +
+  "با این حال خارج می‌شوید؟";
 
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
@@ -45,62 +82,134 @@ function readProfileCache(uid: string): { profile: UserProfile; isAdmin: boolean
   try {
     const raw = localStorage.getItem(profileCacheKey(uid));
     return raw ? JSON.parse(raw) : null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
-async function loadState(session: Session): Promise<AuthState> {
-  setStorageScope(session.user.id);
+function toAuthState(session: Session, profile: UserProfile, isAdmin: boolean): AuthState {
+  const kind = classifyUserAccess(profile, isAdmin);
+  if (kind === "rejected") return { status: "rejected", username: profile.username };
+  if (kind === "pending") return { status: "pending", username: profile.username };
+  if (kind === "expired") {
+    if (isAdmin) {
+      return { status: "authenticated", session, profile, isAdmin: true };
+    }
+    try {
+      if (!isCapacitorOfflineReadOnly()) {
+        void supabase.from("profiles").update({ status: "expired" }).eq("id", session.user.id).lte("end_date", new Date().toISOString());
+      }
+    } catch {}
+    return { status: "expired", username: profile.username, profile, session };
+  }
+  return { status: "authenticated", session, profile, isAdmin };
+}
 
-  // hydrateFromCloud fails when offline — that's fine, local data is source of truth
-  try { await hydrateFromCloud(session.user.id); } catch {}
+async function loadState(
+  session: Session,
+  prev?: { userId: string | null; isAdmin: boolean },
+): Promise<AuthState> {
+  beginUserScope(session.user.id);
 
-  let profile: UserProfile | null = null;
-  let isAdmin = false;
-
-  try {
-    const { data } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("id", session.user.id)
-      .maybeSingle();
-
-    if (!data) return { status: "unauthenticated" };
-
-    const { data: roleRow } = await supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", session.user.id)
-      .eq("role", "admin")
-      .maybeSingle();
-
-    isAdmin = !!roleRow;
-    profile = data as UserProfile;
-    saveProfileCache(session.user.id, profile, isAdmin);
-  } catch {
-    // Offline path: fall back to cached profile
-    const cached = readProfileCache(session.user.id);
-    if (!cached) return { status: "unauthenticated" };
-    profile = cached.profile;
-    isAdmin = cached.isAdmin;
+  const skipNetwork = capacitorNetworkDown();
+  if (!skipNetwork) {
+    try {
+      await Promise.race([
+        hydrateFromCloud(session.user.id),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 2800);
+        }),
+      ]);
+    } catch {
+      /* local store remains source of truth */
+    }
   }
 
-  if (isAdmin) {
-    return { status: "authenticated", session, profile, isAdmin: true };
+  let live: UserProfile | null = null;
+  let liveIsAdmin = false;
+  let roleQuerySucceeded = false;
+
+  if (!skipNetwork) {
+    try {
+      const { data, error } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", session.user.id)
+        .maybeSingle();
+
+      if (!error && data) {
+        live = data as UserProfile;
+        try {
+          const { data: roleRow, error: roleErr } = await supabase
+            .from("user_roles")
+            .select("role")
+            .eq("user_id", session.user.id)
+            .eq("role", "admin")
+            .maybeSingle();
+          if (!roleErr) {
+            liveIsAdmin = !!roleRow;
+            roleQuerySucceeded = true;
+          }
+        } catch {
+          roleQuerySucceeded = false;
+        }
+        saveProfileCache(session.user.id, live, roleQuerySucceeded ? liveIsAdmin : false);
+      }
+    } catch {
+      // شبکه/RLS — پایین‌تر از کش استفاده می‌شود. JWT معتبر را دور نمی‌اندازیم.
+    }
   }
 
-  if (profile.status === "rejected") return { status: "rejected", username: profile.username };
-  if (profile.status === "pending") return { status: "pending", username: profile.username };
+  const picked = pickProfileForSession({
+    session: session.user,
+    live,
+    liveIsAdmin,
+    cached: readProfileCache(session.user.id),
+  });
+  const isAdmin = keepLiveAdminRole({
+    sameUser: Boolean(prev?.userId && prev.userId === session.user.id),
+    previousIsAdmin: Boolean(prev?.isAdmin),
+    roleQuerySucceeded,
+    liveIsAdmin: picked.source === "live" ? liveIsAdmin : false,
+  });
+  writeStaySignedIn(session.user.id);
+  return toAuthState(session, picked.profile, isAdmin);
+}
 
-  if (profile.end_date && new Date(profile.end_date) < new Date()) {
-    // Best-effort DB update — ignore failure when offline
-    try { await supabase.from("profiles").update({ status: "expired" }).eq("id", session.user.id); } catch {}
-    return { status: "expired", username: profile.username, profile };
-  }
-  if (profile.status === "expired") {
-    return { status: "expired", username: profile.username, profile };
-  }
+function restoreDeviceAuth(): AuthState | null {
+  const stayId = readStaySignedIn();
+  if (!stayId) return null;
+  const cached = readProfileCache(stayId);
+  if (!cached || cached.profile.id !== stayId) return null;
+  setStorageScope(stayId);
+  const kind = classifyUserAccess(cached.profile, false);
+  if (kind === "pending") return { status: "pending", username: cached.profile.username };
+  if (kind === "rejected") return { status: "rejected", username: cached.profile.username };
+  return {
+    status: "offline-cached",
+    username: cached.profile.username,
+    profile: cached.profile,
+    userId: stayId,
+  };
+}
 
-  return { status: "authenticated", session, profile, isAdmin: false };
+function capacitorNetworkDown(): boolean {
+  if (!isCapacitor()) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  return isCapacitorOfflineReadOnly();
+}
+
+function scopedUserId(state: AuthState): string | null {
+  if (state.status === "authenticated" || state.status === "expired") return state.session.user.id;
+  if (state.status === "offline-cached") return state.userId;
+  return null;
+}
+
+function optimisticStateFromCache(session: Session): AuthState | null {
+  const cached = readProfileCache(session.user.id);
+  if (!cached || cached.profile.id !== session.user.id) return null;
+  // نقش ادمین عمداً از کش نمی‌آید؛ localStorage قابل دستکاری است.
+  return toAuthState(session, cached.profile, false);
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -115,15 +224,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AuthState>({ status: "unauthenticated" });
   const stateRef = useRef(state);
   stateRef.current = state;
+  const explicitSignOutRef = useRef(false);
+  const [needsSignIn, setNeedsSignIn] = useState(false);
+  const syncSessionRef = useRef<((session: Session | null) => Promise<void>) | null>(null);
 
-  const refreshProfile = async () => {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) {
+  const adoptNoSession = () => {
+    if (explicitSignOutRef.current) {
+      explicitSignOutRef.current = false;
+      clearStaySignedIn();
       setStorageScope(null);
       setState({ status: "unauthenticated" });
       return;
     }
-    setState(await loadState(session));
+    const stayId = readStaySignedIn();
+    if (
+      shouldRestoreDeviceSession({
+        hasLiveSession: false,
+        explicitSignOut: false,
+        stayUserId: stayId,
+      })
+    ) {
+      const local = restoreDeviceAuth();
+      if (local) {
+        setState(local);
+        return;
+      }
+    }
+    if (shouldKeepExistingSession("unauthenticated", stateRef.current.status, false, Boolean(stayId))) {
+      return;
+    }
+    setStorageScope(null);
+    setState({ status: "unauthenticated" });
+  };
+
+  const refreshProfile = async () => {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    if (!session) {
+      adoptNoSession();
+      return;
+    }
+    const cur = stateRef.current;
+    const next = await loadState(session, {
+      userId: scopedUserId(cur),
+      isAdmin: cur.status === "authenticated" && cur.isAdmin,
+    });
+    if (shouldKeepExistingSession(next.status, stateRef.current.status, true, true)) {
+      return;
+    }
+    setState(next);
   };
 
   useEffect(() => {
@@ -135,9 +285,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (!session) {
         stopCloudSync();
-        setStorageScope(null);
         if (!disposed && currentRevision === revision) {
-          setState({ status: "unauthenticated" });
+          adoptNoSession();
         }
         return;
       }
@@ -148,75 +297,185 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // current page and discard the in-progress file selection / form state).
       const cur = stateRef.current;
       const sameUser =
-        (cur.status === "authenticated" && cur.session.user.id === session.user.id) ||
-        (cur.status === "expired" && cur.profile.id === session.user.id);
+        scopedUserId(cur) === session.user.id ||
+        ((cur.status === "pending" || cur.status === "rejected") &&
+          readProfileCache(session.user.id)?.profile.id === session.user.id);
       if (!disposed && currentRevision === revision && !sameUser) {
-        // Optimistic hydration: اگر پروفایل این کاربر در کش داریم،
-        // مستقیم وضعیت authenticated را نشان بده تا اسپینر
-        // «در حال احراز هویت...» ظاهر نشود. loadState در پس‌زمینه
-        // اجرا می‌شود و در صورت تغییر، وضعیت را reconcile می‌کند.
-        const cached = readProfileCache(session.user.id);
-        const usableCache =
-          cached &&
-          (cached.isAdmin ||
-            (cached.profile.status !== "pending" &&
-              cached.profile.status !== "rejected" &&
-              cached.profile.status !== "expired" &&
-              (!cached.profile.end_date ||
-                new Date(cached.profile.end_date) >= new Date())));
-        if (usableCache) {
+        const optimistic = optimisticStateFromCache(session);
+        if (optimistic) {
           setStorageScope(session.user.id);
-          setState({
-            status: "authenticated",
-            session,
-            profile: cached!.profile,
-            isAdmin: cached!.isAdmin,
-          });
+          setState(optimistic);
         } else {
           setState({ status: "loading" });
         }
       }
 
-      const nextState = await loadState(session);
+      const nextState = await loadState(session, {
+        userId: scopedUserId(cur),
+        isAdmin: cur.status === "authenticated" && cur.isAdmin,
+      });
       if (!disposed && currentRevision === revision) {
+        if (shouldKeepExistingSession(nextState.status, stateRef.current.status, true, true)) {
+          return;
+        }
         setState(nextState);
       }
     };
 
+    syncSessionRef.current = syncSession;
     supabase.auth.getSession().then(({ data: { session } }) => {
       void syncSession(session);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
-      // SIGNED_IN for the already-authenticated (or pending/expired) user is a
-      // no-op on tab focus / mobile resume — Supabase re-emits it after every
-      // TOKEN_REFRESHED and window focus. Re-running loadState there causes
-      // the "در حال احراز هویت..." flicker the user is complaining about.
+    let signedOutTimer: ReturnType<typeof setTimeout> | null = null;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
       const cur = stateRef.current;
-      if (event === "SIGNED_IN" && session) {
-        // Any resolved state means we've already loaded this user's profile.
-        // A truly new user only arrives after an explicit SIGNED_OUT.
-        if (cur.status !== "loading" && cur.status !== "unauthenticated") return;
+      const curId = scopedUserId(cur);
+      if (event === "SIGNED_OUT") {
+        if (signedOutTimer) clearTimeout(signedOutTimer);
+        signedOutTimer = setTimeout(() => {
+          signedOutTimer = null;
+          void syncSession(null);
+        }, 350);
+        return;
       }
+      if (signedOutTimer) {
+        clearTimeout(signedOutTimer);
+        signedOutTimer = null;
+      }
+      if (!shouldSyncOnAuthEvent(event, cur.status, curId, session?.user.id ?? null)) return;
       void syncSession(session);
     });
 
+    const onOnline = () => {
+      try {
+        void supabase.auth.startAutoRefresh();
+      } catch {
+        /* noop */
+      }
+      void refreshProfile();
+    };
+    const onOffline = () => {
+      try {
+        void supabase.auth.stopAutoRefresh();
+      } catch {
+        /* noop */
+      }
+    };
+    if (isCapacitor()) {
+      window.addEventListener("online", onOnline);
+      window.addEventListener("offline", onOffline);
+      window.addEventListener(ONLINE_CONFIRMED_EVENT, onOnline);
+      if (typeof navigator !== "undefined" && navigator.onLine === false) onOffline();
+    }
+
     return () => {
       disposed = true;
+      syncSessionRef.current = null;
+      if (signedOutTimer) clearTimeout(signedOutTimer);
       subscription.unsubscribe();
+      if (isCapacitor()) {
+        window.removeEventListener("online", onOnline);
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener(ONLINE_CONFIRMED_EVENT, onOnline);
+      }
     };
   }, []);
 
-  const signOut = async () => {
+  // ── برگشتن خودکار از حالت «فقط دادهٔ روی دستگاه» ──
+  // وضعیت offline-cached یعنی برنامه باز است ولی نشست سرور نداریم؛ در این حالت
+  // همگام‌سازی خاموش است. قبلاً (به‌جز هنگام وصل شدن اینترنت در اپ اندروید) هیچ چیز
+  // دوباره نشست را امتحان نمی‌کرد: اگر هنگام باز شدن برنامه تازه‌سازی توکن یک بار جواب
+  // نمی‌داد، آن دستگاه تا بارگذاری مجدد نه چیزی می‌فرستاد و نه چیزی می‌گرفت، بدون هیچ
+  // پیامی. حالا تا برگشتن نشست، هر چند ثانیه و با هر برگشتن به برنامه دوباره تلاش می‌شود.
+  const offlineCached = state.status === "offline-cached";
+  useEffect(() => {
+    if (!offlineCached) {
+      setNeedsSignIn(false);
+      return;
+    }
+    let cancelled = false;
+    let busy = false;
+    const attempt = async () => {
+      if (cancelled || busy) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (capacitorNetworkDown()) return;
+      busy = true;
+      try {
+        // اگر توکن منقضی شده باشد همین فراخوانی تازه‌سازی را هم امتحان می‌کند
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (session) {
+          setNeedsSignIn(false);
+          await syncSessionRef.current?.(session);
+          return;
+        }
+        // نشستی روی دستگاه نمانده (سرور آن را باطل کرده): فقط ورود دوباره کمک می‌کند
+        setNeedsSignIn(!hasStoredAuthSession());
+      } catch {
+        /* شبکه — دفعهٔ بعد */
+      } finally {
+        busy = false;
+      }
+    };
+    const run = () => void attempt();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") run();
+    };
+    const first = window.setTimeout(run, 1500);
+    const timer = window.setInterval(run, 20_000);
+    window.addEventListener("online", run);
+    window.addEventListener("focus", run);
+    window.addEventListener(ONLINE_CONFIRMED_EVENT, run);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+      window.removeEventListener("online", run);
+      window.removeEventListener("focus", run);
+      window.removeEventListener(ONLINE_CONFIRMED_EVENT, run);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [offlineCached]);
+
+  const signInAgain = () => {
+    // دادهٔ این حساب (همراه تغییرات ذخیره‌نشده و نشانه‌هایشان) در حافظهٔ اسکوپ‌شدهٔ خودش
+    // می‌ماند؛ ورود بعدی همین حساب آن‌ها را به سرور می‌فرستد.
+    explicitSignOutRef.current = false;
+    clearStaySignedIn();
     stopCloudSync();
-    await supabase.auth.signOut();
+    setStorageScope(null);
+    setNeedsSignIn(false);
+    setState({ status: "unauthenticated" });
+  };
+
+  const signOut = async () => {
+    // قبلاً صف ذخیره بدون ارسال دور ریخته می‌شد و در اپ اندروید حافظهٔ محلی کاربر
+    // (همراه تغییرات ذخیره‌نشده) پاک می‌شد: هر چه در چند ثانیهٔ آخر یا آفلاین ثبت
+    // شده بود برای همیشه از بین می‌رفت. حالا اول ذخیره می‌کنیم.
+    const synced = await flushPendingCloudWrites();
+    if (!synced && typeof window !== "undefined" && !window.confirm(UNSYNCED_SIGN_OUT_MESSAGE)) {
+      return;
+    }
+    explicitSignOutRef.current = true;
+    clearStaySignedIn();
+    const prev = stateRef.current;
+    const prevId = scopedUserId(prev);
+    stopCloudSync();
+    await supabase.auth.signOut({ scope: "local" });
+    // تغییرات ذخیره‌نشده روی همین دستگاه می‌مانند تا ورود بعدی همین حساب آن‌ها را بفرستد.
+    if (isCapacitor() && prevId && synced) clearUserOfflineCache(prevId);
     setStorageScope(null);
     setState({ status: "unauthenticated" });
   };
 
   return (
-    <AuthContext.Provider value={{ state, signOut, refreshProfile }}>
+    <AuthContext.Provider value={{ state, signOut, refreshProfile, needsSignIn, signInAgain }}>
       {children}
     </AuthContext.Provider>
   );

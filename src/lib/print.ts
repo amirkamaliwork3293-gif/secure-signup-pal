@@ -14,6 +14,7 @@
  */
 
 import { isWebView } from "@/lib/isWebView";
+import { RECEIPT_MARK, withReceiptPageHeight } from "@/lib/receipt";
 
 type PrinterPlugin = {
   print?: (opts: { content: string; name?: string; orientation?: string }) => Promise<void>;
@@ -53,7 +54,7 @@ declare global {
   }
 }
 
-/** اندازه کاغذ چاپ فاکتور — با @page و مقیاس خودکار روی یک صفحه جا می‌شود */
+/** اندازه کاغذ چاپ فاکتور — با @page تنظیم می‌شود؛ فاکتورهای بلند چند صفحه می‌شوند */
 export type PaperSize = "A4" | "A5" | "Letter";
 
 export const PAPER_SIZES: { id: PaperSize; label: string; wMm: number; hMm: number }[] = [
@@ -67,51 +68,26 @@ export function normalizePaperSize(v?: string | null): PaperSize {
   return "A4";
 }
 
-/** CSS اندازه صفحه + اسکریپت مقیاس تا کل فاکتور در یک برگه جا شود */
-export function printFitAssets(paper: PaperSize, marginMm = 7): { css: string; script: string } {
-  const spec = PAPER_SIZES.find((p) => p.id === paper) ?? PAPER_SIZES[0];
+/**
+ * CSS اندازه صفحه برای چاپ.
+ * مقیاس اجباری (zoom/transform) عمداً حذف شده — همان اسکریپت فاکتور را تا ۴۲٪
+ * کوچک می‌کرد و در پیش‌نمایش روی صفحه هم اجرا می‌شد. فاکتورهای بلند روی چند
+ * صفحه چاپ می‌شوند تا نوشته‌ها خوانا بمانند.
+ */
+export function printFitAssets(paper: PaperSize, marginMm = 10): { css: string; script: string } {
   const cssSize = paper === "Letter" ? "letter" : paper;
   const css = `
   @page { size: ${cssSize} portrait; margin: ${marginMm}mm; }
   html, body { margin: 0 !important; }
   #print-root { width: 100%; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
   @media print {
     body { padding: 0 !important; background: #fff !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     #print-root { box-shadow: none !important; }
   }
   `;
-  const script = `<script>
-(function(){
-  var PAGE_W = ${spec.wMm};
-  var PAGE_H = ${spec.hMm};
-  var MARGIN = ${marginMm};
-  function fit(){
-    var root = document.getElementById('print-root');
-    if (!root) return;
-    root.style.zoom = '1';
-    root.style.transform = 'none';
-    var availW = (PAGE_W - MARGIN * 2) * 96 / 25.4;
-    var availH = (PAGE_H - MARGIN * 2) * 96 / 25.4;
-    var w = Math.max(root.scrollWidth, root.offsetWidth);
-    var h = Math.max(root.scrollHeight, root.offsetHeight);
-    var s = Math.min(1, availW / Math.max(1, w), availH / Math.max(1, h));
-    if (s < 0.995) {
-      s = Math.max(0.42, s);
-      if ('zoom' in root.style) root.style.zoom = String(s);
-      else {
-        root.style.transformOrigin = 'top center';
-        root.style.transform = 'scale(' + s + ')';
-      }
-    }
-  }
-  window.addEventListener('load', fit);
-  window.addEventListener('beforeprint', fit);
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(fit).catch(function(){});
-  setTimeout(fit, 250);
-  setTimeout(fit, 700);
-})();
-</script>`;
-  return { css, script };
+  return { css, script: "" };
 }
 
 /** آیا داخل اپلیکیشن نیتیو (APK) هستیم؟ */
@@ -162,6 +138,10 @@ export async function printHtml(html: string, title = "چاپ"): Promise<boolean
   if (printInFlight) return true;
   printInFlight = true;
   try {
+    // فیش: ارتفاع واقعی صفحه از روی محتوا (کاغذ رول) — بدون این، چاپگر کاغذ A4 فرض
+    // می‌کرد و فیش کوچک/نصفه چاپ می‌شد. فونت هم داخل سند جاسازی می‌شود.
+    if (html.includes(RECEIPT_MARK)) html = await prepareReceiptHtml(html);
+    html = await inlinePrintFonts(html);
     const printer = nativePrinter();
     if (printer) {
       try {
@@ -184,7 +164,15 @@ export async function printHtml(html: string, title = "چاپ"): Promise<boolean
 }
 
 function inferIframeSize(html: string): { width: string; height: string } {
+  // فیش: عرض و ارتفاع دقیق صفحه (پس از prepareReceiptHtml) — قاب کوتاه‌تر از فیش
+  // در بعضی مرورگرها انتهای فیش را نمی‌انداخت
+  if (html.includes(RECEIPT_MARK)) {
+    const m = html.match(/@page\s*\{\s*size:\s*([\d.]+)mm\s+([\d.]+)mm/i);
+    if (m) return { width: `${m[1]}mm`, height: `${m[2]}mm` };
+  }
   if (/size:\s*80mm/i.test(html)) return { width: "80mm", height: "240mm" };
+  const customMm = html.match(/@page\s*\{[^}]*size:\s*([\d.]+)mm\s+([\d.]+)mm/i);
+  if (customMm) return { width: `${customMm[1]}mm`, height: `${customMm[2]}mm` };
   if (/size:\s*A5/i.test(html)) return { width: "148mm", height: "210mm" };
   if (/size:\s*letter/i.test(html)) return { width: "215.9mm", height: "279.4mm" };
   return { width: "210mm", height: "297mm" };
@@ -223,22 +211,24 @@ function iframePrint(html: string, opts: { allowWindowFallback: boolean }): Prom
       const doPrint = () => {
         if (fired) return;
         fired = true;
-        // فونت از گوگل لود نمی‌شود؛ کمی صبر برای layout کافی است
-        setTimeout(() => {
-          try {
-            const win = iframe.contentWindow;
-            if (!win || typeof win.print !== "function") throw new Error("no print");
-            win.focus();
-            win.print();
-            cleanup();
-            resolve(true);
-          } catch (e) {
-            console.warn("[print] iframe print failed", e);
-            cleanup();
-            if (opts.allowWindowFallback) resolve(fallbackWindowPrint(html));
-            else resolve(false);
-          }
-        }, 220);
+        // صبر برای فونت وزیرمتن (همان فونت پیش‌نمایش) و layout — حداکثر ۲٫۵ ثانیه
+        void waitForFonts(iframe.contentDocument, 2500).then(() =>
+          setTimeout(() => {
+            try {
+              const win = iframe.contentWindow;
+              if (!win || typeof win.print !== "function") throw new Error("no print");
+              win.focus();
+              win.print();
+              cleanup();
+              resolve(true);
+            } catch (e) {
+              console.warn("[print] iframe print failed", e);
+              cleanup();
+              if (opts.allowWindowFallback) resolve(fallbackWindowPrint(html));
+              else resolve(false);
+            }
+          }, 220),
+        );
       };
 
       iframe.onload = doPrint;
@@ -394,3 +384,118 @@ export async function savePdf(
 /** پیام استاندارد وقتی ذخیره/چاپ در نسخه قدیمی اپ ممکن نیست */
 export const OLD_APP_MESSAGE =
   "این قابلیت در نسخه قدیمی اپلیکیشن در دسترس نیست — لطفاً نسخه جدید APK را از سایت دانلود و نصب کنید.";
+
+// ─── فیش: اندازه‌گیری ارتفاع و جاسازی فونت ───────────────────────────────────
+
+async function waitForFonts(doc: Document | null | undefined, timeoutMs: number): Promise<void> {
+  try {
+    const ready = (doc as Document & { fonts?: { ready?: Promise<unknown> } })?.fonts?.ready;
+    if (!ready) return;
+    await Promise.race([ready, new Promise((r) => setTimeout(r, timeoutMs))]);
+  } catch {
+    /* ignore */
+  }
+}
+
+const PX_TO_MM = 25.4 / 96;
+
+/**
+ * ارتفاع واقعی محتوای فیش (پیکسل CSS) در قابی پنهان با عرض واقعی کاغذ.
+ * اگر اندازه‌گیری ممکن نبود ۰ برمی‌گردد.
+ */
+export function measureReceiptHeightPx(html: string): Promise<number> {
+  return new Promise((resolve) => {
+    if (typeof document === "undefined") return resolve(0);
+    const paper = Number(html.match(/data-kamix-receipt="([\d.]+)"/)?.[1]) || 80;
+    let done = false;
+    const finish = (h: number) => {
+      if (done) return;
+      done = true;
+      try {
+        document.body.removeChild(frame);
+      } catch {
+        /* ignore */
+      }
+      resolve(h);
+    };
+    const frame = document.createElement("iframe");
+    frame.setAttribute("title", "receipt-measure");
+    Object.assign(frame.style, {
+      position: "fixed",
+      left: "-10000px",
+      top: "0",
+      width: `${paper}mm`,
+      height: "100px",
+      border: "0",
+      visibility: "hidden",
+    });
+    frame.onload = () => {
+      // Chrome/WebView هنگام افزودن قاب یک load برای about:blank هم می‌فرستد. قبلاً همان
+      // صفحهٔ خالی اندازه گرفته می‌شد (~۲۷ میلی‌متر) و فیش به تکه‌های ۲۷ میلی‌متری روی
+      // صفحه‌های جدا شکسته می‌شد. فقط سند خود فیش اندازه گرفته شود.
+      if (!frame.contentDocument?.documentElement?.hasAttribute(RECEIPT_MARK)) return;
+      void waitForFonts(frame.contentDocument, 2500).then(() => {
+        try {
+          const doc = frame.contentDocument;
+          // ارتفاع واقعی محتوا (نه ارتفاع قاب): پایین‌ترین لبهٔ ظرف فیش
+          const box = doc?.querySelector(".r") ?? doc?.body;
+          finish(box ? Math.ceil(box.getBoundingClientRect().bottom) : 0);
+        } catch {
+          finish(0);
+        }
+      });
+    };
+    document.body.appendChild(frame);
+    frame.srcdoc = html;
+    setTimeout(() => finish(0), 5000);
+  });
+}
+
+/**
+ * ‎@page‎ فیش را به «عرض × ارتفاع دقیق محتوا» تبدیل می‌کند (یک صفحهٔ بلند بدون برش).
+ * اگر اندازه‌گیری ممکن نبود، همان HTML (با ارتفاع پیش‌فرض) برمی‌گردد.
+ */
+export async function prepareReceiptHtml(html: string): Promise<string> {
+  const h = await measureReceiptHeightPx(html);
+  if (!h) return html;
+  return withReceiptPageHeight(html, Math.ceil(h * PX_TO_MM) + 2);
+}
+
+let fontDataCache: Record<string, string> | null = null;
+
+async function loadFontData(): Promise<Record<string, string> | null> {
+  if (fontDataCache) return fontDataCache;
+  if (typeof fetch === "undefined" || typeof window === "undefined") return null;
+  const files = ["Vazirmatn-Regular.woff2", "Vazirmatn-Bold.woff2", "Vazirmatn-Black.woff2"];
+  try {
+    const out: Record<string, string> = {};
+    for (const f of files) {
+      const res = await fetch(`/fonts/${f}`);
+      if (!res.ok) return null;
+      const buf = new Uint8Array(await res.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) {
+        bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+      }
+      out[f] = `data:font/woff2;base64,${btoa(bin)}`;
+    }
+    fontDataCache = out;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * آدرس فونت‌های وزیرمتن داخل سند با data: جایگزین می‌شود تا چاپ داخل اپ اندروید
+ * (پلاگین چاپ، بدون دسترسی به آدرس سایت) و چاپ آفلاین هم همان فونت پیش‌نمایش را داشته باشد.
+ */
+export async function inlinePrintFonts(html: string): Promise<string> {
+  if (!/fonts\/Vazirmatn-/.test(html)) return html;
+  const data = await loadFontData();
+  if (!data) return html;
+  return html.replace(
+    /url\("[^"]*\/fonts\/(Vazirmatn-(?:Regular|Bold|Black)\.woff2)"\)/g,
+    (m, file: string) => (data[file] ? `url("${data[file]}")` : m),
+  );
+}

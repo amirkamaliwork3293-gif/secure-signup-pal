@@ -1,4 +1,5 @@
 import { AuthGuard } from "@/components/AuthGuard";
+import { requireOnlineWrite } from "@/lib/online-status";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { Layout } from "@/components/Layout";
@@ -10,6 +11,7 @@ import {
   formatToman,
   formatNumber,
   stockStatus,
+  productTracksStock,
   parseNumberInput,
   toDisplayAmount,
   fromDisplayAmount,
@@ -30,6 +32,8 @@ import {
   type UnitDef,
 } from "@/lib/store";
 import { generateUniqueCode } from "@/lib/barcode-code";
+import { convertProductUnit } from "@/lib/product-unit-change";
+import { unitsConvertible } from "@/lib/units";
 import { filterAndRankSearch } from "@/lib/search";
 import { isWebView } from "@/lib/isWebView";
 // مودال‌های سنگین فقط هنگام باز شدن بارگذاری می‌شوند (bwip-js/jsPDF/xlsx) تا
@@ -67,6 +71,7 @@ import {
   Mic,
   Percent,
 } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
 import { z } from "zod";
 
 const searchSchema = z.object({ code: z.string().optional(), q: z.string().optional() });
@@ -119,7 +124,8 @@ function ProductsPageInner() {
 
   const remove = (id: string) => {
     if (!confirm("حذف این محصول؟")) return;
-    setList(list.filter((p) => p.id !== id));
+    if (!requireOnlineWrite()) return;
+    products.remove([id]);
   };
 
   const removeAll = () => {
@@ -130,11 +136,14 @@ function ProductsPageInner() {
       )
     )
       return;
-    setList([]);
+    if (!requireOnlineWrite()) return;
+    // فقط همان محصولاتی که کاربر دید و تأیید کرد؛ کالایی که همین حالا از دستگاه دیگر رسیده حذف نمی‌شود.
+    products.remove(list.map((p) => p.id));
     setSelected(new Set());
   };
 
   const onCreate = (p: Omit<Product, "id">) => {
+    if (!requireOnlineWrite()) return;
     if (p.code && products.getAll().some((x) => x.code === p.code)) {
       alert("محصولی با همین کد قبلاً ثبت شده است.");
       return;
@@ -145,7 +154,24 @@ function ProductsPageInner() {
   };
 
   const onEdit = (p: Product) => {
-    setList(list.map((x) => (x.id === p.id ? p : x)));
+    if (!requireOnlineWrite()) return;
+    const original = editTarget && editTarget.id === p.id ? editTarget : p;
+    let edited = p;
+    // تغییر واحد بین کیلوگرم/گرم (یا لیتر/میلی‌لیتر): موجودی و قیمت‌ها فقط با تأیید کاربر
+    // تبدیل می‌شوند؛ شاید کاربر فقط برچسب اشتباه را درست می‌کند.
+    if (unitsConvertible(original.unit, p.unit)) {
+      const current = products.findById(p.id) ?? original;
+      const convert = confirm(
+        `واحد «${p.name}» از «${original.unit}» به «${p.unit}» تغییر کرد.\n\n` +
+          `آیا موجودی، قیمت‌ها و فرمول تولید هم به «${p.unit}» تبدیل شوند؟\n` +
+          `(مثلاً ۲ کیلوگرم ← ۲٬۰۰۰ گرم و قیمت هر کیلو ← قیمت هر گرم)\n\n` +
+          `«تأیید» = تبدیل شود · «انصراف» = اعداد همان‌طور بمانند و فقط واحد عوض شود`,
+      );
+      if (convert) edited = convertProductUnit(p, original, current);
+    }
+    if (!products.applyEdit(edited, original)) {
+      alert("این محصول در این فاصله (از دستگاه دیگر) حذف شده و ذخیره نشد.");
+    }
     setEditTarget(null);
   };
 
@@ -282,7 +308,8 @@ function ProductsPageInner() {
       "قیمت عمده/کارتنی (تومان)": p.wholesalePrice ?? "",
       "حداقل تعداد عمده": p.wholesaleMinQty ?? "",
       "درصد تخفیف": p.discountPercent ?? "",
-      "هشدار موجودی کم": p.lowStockThreshold ?? 5,
+      "پیگیری موجودی": p.trackStock === false ? "خیر" : "بله",
+      "هشدار موجودی کم": p.trackStock === false ? "" : (p.lowStockThreshold ?? 5),
       توضیحات: p.description ?? "",
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
@@ -310,6 +337,12 @@ function ProductsPageInner() {
   };
 
   const stockBadge = (p: Product) => {
+    if (!productTracksStock(p))
+      return (
+        <span className="text-[10px] font-medium text-violet-700 bg-violet-50 px-1.5 py-0.5 rounded-md">
+          بدون موجودی
+        </span>
+      );
     const s = stockStatus(p);
     const unitLabel = p.unit || "عدد";
     if (s === "out")
@@ -673,7 +706,7 @@ function ProductsPageInner() {
                         </span>
                       );
                     })()}
-                    {p.stock > 0 && (
+                    {productTracksStock(p) && p.stock > 0 && (
                       <span className="text-[10px] text-muted-foreground">
                         ارزش: {formatToman(p.price * p.stock)}
                       </span>
@@ -861,6 +894,7 @@ function ProductModal({
   const [lowThreshold, setLow] = useState(
     initial?.lowStockThreshold ? String(initial.lowStockThreshold) : "5",
   );
+  const [trackStock, setTrackStock] = useState(initial?.trackStock !== false);
   const [unit, setUnit] = useState(initial?.unit ?? COUNT_UNIT);
   // فیلدهای اختیاری — صرفاً پیشنهادی، هیچ‌کدام الزامی نیستند
   const [showOptional, setShowOptional] = useState(
@@ -924,7 +958,10 @@ function ProductModal({
       code: code.trim(),
       stock: parseNumberInput(stock) || 0,
       description: desc.trim() || undefined,
-      lowStockThreshold: parseNumberInput(lowThreshold) || 5,
+      lowStockThreshold: trackStock
+        ? parseNumberInput(lowThreshold) || 5
+        : initial?.lowStockThreshold,
+      trackStock: trackStock ? undefined : false,
       unit,
       buyPrice: storedPrice(buyPrice),
       consumerPrice: storedPrice(consumerPrice),
@@ -998,26 +1035,52 @@ function ProductModal({
               className={inputCls}
             />
           </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label={unit !== COUNT_UNIT ? `قیمت هر ${unit} (${unitMoney}) *` : `قیمت (${unitMoney}) *`}>
-              <PriceInput value={price} onChange={setPrice} placeholder="۲۵٬۰۰۰" />
-            </Field>
-            {appSettings.trackInventory !== false && (
-              <Field
-                label={
-                  unit !== COUNT_UNIT ? `موجودی (${unit}) — اختیاری` : "موجودی انبار (اختیاری)"
-                }
-              >
-                <input
-                  value={stock}
-                  onChange={(e) => setStock(e.target.value)}
-                  inputMode="decimal"
-                  placeholder="خالی بماند اگر انبار ندارید"
-                  className={inputCls}
+          <Field
+            label={
+              unit !== COUNT_UNIT ? `قیمت هر ${unit} (${unitMoney}) *` : `قیمت (${unitMoney}) *`
+            }
+          >
+            <PriceInput value={price} onChange={setPrice} placeholder="۲۵٬۰۰۰" />
+          </Field>
+          {appSettings.trackInventory !== false && (
+            <>
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border px-3 py-2">
+                <span className="text-xs font-medium">پیگیری موجودی</span>
+                <Switch
+                  dir="ltr"
+                  checked={trackStock}
+                  onCheckedChange={setTrackStock}
+                  aria-label="پیگیری موجودی"
                 />
-              </Field>
-            )}
-          </div>
+              </label>
+              {trackStock && (
+                <div className="grid grid-cols-2 gap-2">
+                  <Field
+                    label={
+                      unit !== COUNT_UNIT ? `موجودی (${unit}) — اختیاری` : "موجودی انبار (اختیاری)"
+                    }
+                  >
+                    <input
+                      value={stock}
+                      onChange={(e) => setStock(e.target.value)}
+                      inputMode="decimal"
+                      placeholder="خالی بماند اگر انبار ندارید"
+                      className={inputCls}
+                    />
+                  </Field>
+                  <Field label="هشدار موجودی کم (اختیاری)">
+                    <input
+                      value={lowThreshold}
+                      onChange={(e) => setLow(e.target.value)}
+                      inputMode="numeric"
+                      placeholder="۵"
+                      className={inputCls}
+                    />
+                  </Field>
+                </div>
+              )}
+            </>
+          )}
           <Field label="واحد فروش">
             <div className="flex flex-wrap gap-2">
               {unitDefs.map((u) => (
@@ -1078,33 +1141,16 @@ function ProductModal({
               </div>
             )}
           </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="دسته‌بندی">
-              <select
-                value={category}
-                onChange={(e) => setCat(e.target.value)}
-                className={inputCls}
-              >
-                <option value="">— بدون دسته —</option>
-                {catList.map((c) => (
-                  <option key={c.id} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            {appSettings.trackInventory !== false && (
-              <Field label="هشدار موجودی کم (اختیاری)">
-                <input
-                  value={lowThreshold}
-                  onChange={(e) => setLow(e.target.value)}
-                  inputMode="numeric"
-                  placeholder="۵"
-                  className={inputCls}
-                />
-              </Field>
-            )}
-          </div>
+          <Field label="دسته‌بندی">
+            <select value={category} onChange={(e) => setCat(e.target.value)} className={inputCls}>
+              <option value="">— بدون دسته —</option>
+              {catList.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </Field>
           <Field label="کد بارکد / QR">
             <div className="flex gap-2">
               <input
@@ -1220,23 +1266,23 @@ function ProductModal({
               </p>
               {fromDisplayAmount(parseNumberInput(buyPrice)) > 0 &&
                 fromDisplayAmount(parseNumberInput(price)) > 0 && (
-                <p className="text-[11px] text-muted-foreground">
-                  سود هر واحد:{" "}
-                  <span
-                    className={
-                      fromDisplayAmount(parseNumberInput(price)) >=
-                      fromDisplayAmount(parseNumberInput(buyPrice))
-                        ? "font-semibold text-green-600"
-                        : "font-semibold text-destructive"
-                    }
-                  >
-                    {formatToman(
-                      fromDisplayAmount(parseNumberInput(price)) -
-                        fromDisplayAmount(parseNumberInput(buyPrice)),
-                    )}
-                  </span>
-                </p>
-              )}
+                  <p className="text-[11px] text-muted-foreground">
+                    سود هر واحد:{" "}
+                    <span
+                      className={
+                        fromDisplayAmount(parseNumberInput(price)) >=
+                        fromDisplayAmount(parseNumberInput(buyPrice))
+                          ? "font-semibold text-green-600"
+                          : "font-semibold text-destructive"
+                      }
+                    >
+                      {formatToman(
+                        fromDisplayAmount(parseNumberInput(price)) -
+                          fromDisplayAmount(parseNumberInput(buyPrice)),
+                      )}
+                    </span>
+                  </p>
+                )}
             </div>
           )}
 
@@ -1286,10 +1332,12 @@ function CategoryManager({
   const [editId, setEditId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
 
+  // save دیگر دسته‌ای را حذف نمی‌کند؛ لیست دیالوگ از حافظهٔ تازه خوانده می‌شود
+  // تا دسته‌ای که در حین باز بودن دیالوگ از دستگاه دیگر رسیده هم دیده شود.
   const save = (updated: Category[]) => {
-    setList(updated);
     onChange(updated);
     categories.save(updated);
+    setList(categories.getAll());
   };
 
   const add = () => {
@@ -1299,7 +1347,10 @@ function CategoryManager({
   };
 
   const remove = (id: string) => {
-    save(list.filter((c) => c.id !== id));
+    const name = list.find((c) => c.id === id)?.name ?? "";
+    if (!confirm(`دسته‌بندی «${name}» حذف شود؟ (محصولات این دسته حذف نمی‌شوند)`)) return;
+    categories.remove(id);
+    setList(categories.getAll());
   };
 
   const startEdit = (c: Category) => {
@@ -1308,7 +1359,16 @@ function CategoryManager({
   };
   const commitEdit = () => {
     if (!editName.trim() || !editId) return;
-    save(list.map((c) => (c.id === editId ? { ...c, name: editName.trim() } : c)));
+    const name = editName.trim();
+    if (list.some((c) => c.id !== editId && c.name === name)) {
+      alert("دسته‌ای با همین نام وجود دارد.");
+      return;
+    }
+    // محصولات همین دسته هم به نام جدید منتقل می‌شوند
+    categories.rename(editId, name);
+    const fresh = categories.getAll();
+    onChange(fresh);
+    setList(fresh);
     setEditId(null);
   };
 

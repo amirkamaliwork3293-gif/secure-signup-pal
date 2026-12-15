@@ -4,7 +4,9 @@ import { useServerFn } from "@tanstack/react-start";
 import { supabase } from "@/lib/supabase";
 import { verifyAdminLogin } from "@/lib/auth.functions";
 import { LoginHelpDialog } from "@/components/LoginHelpDialog";
-import { Receipt, Eye, EyeOff, Loader2, ShieldCheck, User } from "lucide-react";
+import { Receipt, Eye, EyeOff, Loader2, ShieldCheck } from "lucide-react";
+
+import { checkoutPhone } from "@/lib/checkout-phone";
 
 const LOGIN_URL = "https://kamixapp.ir/login";
 
@@ -31,8 +33,7 @@ function toEmail(username: string) {
   return `${username.trim().toLowerCase()}@kamali.local`;
 }
 
-export function LoginPage() {
-  const [tab, setTab] = useState<"user" | "admin">("user");
+export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
@@ -42,16 +43,24 @@ export function LoginPage() {
   const adminLogin = useServerFn(verifyAdminLogin);
 
   const handleSubmit = async () => {
+    if (loading) return;
     setError("");
     const u = username.trim();
     if (!u || !password) { setError("یوزرنیم و رمز عبور را وارد کنید."); return; }
 
     setLoading(true);
 
-    if (tab === "admin") {
+    if (adminMode) {
       try {
-        const { email } = await adminLogin({ data: { username: u, password } });
-        const { error: err } = await supabase.auth.signInWithPassword({ email, password });
+        // رمز ادمین هرگز به Supabase فرستاده نمی‌شود. سرور اعتبارسنجی می‌کند
+        // (با قفل پس از تلاش‌های ناموفق) و نشست آماده را برمی‌گرداند.
+        // رمز حساب Supabase یک مقدار تصادفی است که در هر ورود عوض می‌شود، پس
+        // کسی نمی‌تواند با دانستن ADMIN_PASSWORD مستقیماً signInWithPassword بزند.
+        const res = await adminLogin({ data: { username: u, password } });
+        const { error: err } = await supabase.auth.setSession({
+          access_token: res.access_token,
+          refresh_token: res.refresh_token,
+        });
         if (err) { setError(err.message); setLoading(false); return; }
         navigate({ to: "/admin" });
       } catch (e: any) {
@@ -61,21 +70,30 @@ export function LoginPage() {
       return;
     }
 
-    // Regular user login
-    const { error: err } = await supabase.auth.signInWithPassword({
-      email: toEmail(u),
-      password,
-    });
-    if (err) {
-      setError(
-        err.message.includes("Invalid login")
-          ? "یوزرنیم یا رمز عبور اشتباه است."
-          : err.message,
-      );
-    } else {
-      navigate({ to: "/" });
+    const connectionError = "ارتباط با سرویس ورود کامل نشد. چند لحظه بعد دوباره تلاش کنید.";
+    try {
+      const phone = checkoutPhone(u);
+      const identifier = /^09\d{9}$/.test(phone) ? phone : u;
+      let { error: err } = await supabase.auth.signInWithPassword({ email: toEmail(identifier), password });
+      if (err?.message.includes("Invalid login") && identifier !== u) {
+        // Older accounts may have a literal username that resembles a formatted phone number.
+        ({ error: err } = await supabase.auth.signInWithPassword({ email: toEmail(u), password }));
+      }
+      if (err) {
+        if (err.message.includes("Invalid login")) {
+          setError("یوزرنیم یا رمز عبور اشتباه است.");
+        } else {
+          setError(err.name === "AuthRetryableFetchError" || /timeout|failed to fetch/i.test(err.message)
+            ? connectionError : err.message);
+        }
+        return;
+      }
+      await navigate({ to: "/" });
+    } catch {
+      setError(connectionError);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -91,35 +109,23 @@ export function LoginPage() {
       </div>
 
       <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-card">
-        {/* Tabs */}
-        <div className="mb-5 flex rounded-xl bg-muted p-1">
-          {([
-            { id: "user", label: "ورود کاربر", icon: User },
-            { id: "admin", label: "ورود ادمین", icon: ShieldCheck },
-          ] as const).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => { setTab(id); setError(""); }}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-sm font-medium transition-colors ${
-                tab === id
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
+        {adminMode ? (
+          <div className="mb-5 flex items-center justify-center gap-1.5 rounded-xl bg-muted py-2 text-sm font-medium">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            ورود مدیر سیستم
+          </div>
+        ) : (
+          <div className="mb-5 text-center text-sm font-medium text-foreground">ورود کاربر</div>
+        )}
 
         <div className="space-y-3">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">یوزرنیم</label>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">{adminMode ? "نام کاربری" : "شماره موبایل یا نام کاربری قبلی"}</label>
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-              placeholder={tab === "admin" ? "Amirkamali" : "مثال: ali123"}
+              placeholder={adminMode ? "یوزرنیم مدیر" : "شماره موبایل یا نام کاربری"}
               dir="ltr"
               autoComplete="username"
               className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
@@ -163,7 +169,7 @@ export function LoginPage() {
           </button>
         </div>
 
-        {tab === "user" && (
+        {!adminMode && (
           <div className="mt-5 space-y-2 text-center text-xs text-muted-foreground">
             <div>
               رمز عبور را فراموش کرده‌اید؟{" "}

@@ -10,6 +10,7 @@
  *   product_add         افزودن کالا به فهرست محصولات
  *   product_price_edit  ویرایش قیمت کالا
  *   reminder            یادآوری با تاریخ شمسی و ساعت
+ *   open_reminders       نمایش برنامه/یادآوری‌های یک روز
  *   open_invoice        باز کردن فاکتورهای یک مشتری
  *   query               سؤال گزارشی (فقط خواندن)
  *   manual_ledger       ثبت فروش/سود/یادداشت روزانه بدون فاکتور
@@ -37,10 +38,10 @@ import {
 } from "@/lib/store";
 import {
   extractSpokenMobile,
+  isClearProductWinner,
   matchProducts,
   normalizeFa,
   parseVoiceText,
-  scoreProduct,
   stripSpokenMobile,
   type ParseResult,
   type ParsedCandidate,
@@ -135,6 +136,12 @@ export type AssistantIntent =
       /** تاریخ گفته نشد و «امروز» فرض شد */
       dateDefaulted: boolean;
       recurringDays?: number;
+    }
+  | {
+      kind: "open_reminders";
+      raw: string;
+      /** روزی که باید در صفحهٔ یادآوری‌ها باز شود */
+      at: number;
     }
   | { kind: "query"; raw: string; queryKind: QueryKind; answer: string }
   | {
@@ -231,13 +238,6 @@ function joinClean(tokens: string[], isNoise: (t: string) => boolean): string {
 
 function matchCustomers(phrase: string, list: Customer[]): CustomerCandidate[] {
   return matchPersons(phrase, list).map((c) => ({ customer: c.customer, score: c.score }));
-}
-
-/** برنده‌ی واضح برای کالا — برای شخص از isClearPersonWinner استفاده می‌شود */
-function isClearWinner(scores: number[]): boolean {
-  const [best, second] = scores;
-  if (best === undefined) return false;
-  return best >= 0.6 && (second === undefined || best - second >= 0.2);
 }
 
 // ─── الگوهای تشخیص نیت ────────────────────────────────────────────────────────
@@ -744,6 +744,7 @@ const REMINDER_NOISE = new Set([
   "پس",
   "پسفردا",
   "امروز",
+  "دیروز",
   "هفته",
   "ماه",
   "سال",
@@ -752,6 +753,7 @@ const REMINDER_NOISE = new Set([
   "اینده",
   "هر",
   "نیم",
+  "ربع",
   "و",
   "برای",
   "را",
@@ -779,7 +781,7 @@ function isReminderNoise(t: string): boolean {
 
 function isWhenNoise(t: string): boolean {
   if (t in JMONTH_INDEX) return true;
-  return /^(تاریخ|ساعت|دقیقه|صبح|عصر|شب|ظهر|بعدازظهر|فردا|پسفردا|امروز|هفته|ماه|سال|روز|دیگه|اینده|نیم)$/.test(
+  return /^(تاریخ|ساعت|دقیقه|صبح|عصر|شب|ظهر|بعدازظهر|فردا|پسفردا|امروز|دیروز|هفته|ماه|سال|روز|دیگه|اینده|نیم|ربع)$/.test(
     t,
   );
 }
@@ -810,32 +812,114 @@ type WhenPart = {
   restNorm: string;
 };
 
-function extractTime(semi: string): TimePart | null {
+const PERIOD_TOKENS = new Set(["صبح", "عصر", "شب", "ظهر", "بعدازظهر", "بعد", "از"]);
+
+/** عدد ساعت/دقیقه: «۲۲»، «هفده»، «بیست و دو»، «چهل و پنج» */
+function parseFaClockInt(
+  tokens: string[],
+  i: number,
+  max: number,
+): { n: number; next: number } | null {
+  if (i >= tokens.length) return null;
+  const t = tokens[i];
+  if (/^\d{1,2}$/.test(t)) {
+    const n = parseInt(t, 10);
+    if (n >= 0 && n <= max) return { n, next: i + 1 };
+    return null;
+  }
+  const w = NUMBER_WORDS[t];
+  if (w === undefined) return null;
+  if (w >= 20 && w <= 50 && w % 10 === 0 && tokens[i + 1] === "و") {
+    const ones = NUMBER_WORDS[tokens[i + 2]];
+    if (ones !== undefined && ones >= 1 && ones <= 9) {
+      const n = w + ones;
+      if (n <= max) return { n, next: i + 3 };
+    }
+  }
+  if (w <= max) return { n: w, next: i + 1 };
+  return null;
+}
+
+function skipPeriodTokens(tokens: string[], i: number): number {
+  while (i < tokens.length && PERIOD_TOKENS.has(tokens[i])) i++;
+  return i;
+}
+
+function applyClockPeriod(h: number, semi: string): number {
   const evening = /عصر|شب|بعد از ظهر|بعدازظهر/.test(semi);
   const noon = /ظهر/.test(semi) && !/بعد ?از ?ظهر|بعدازظهر/.test(semi);
-  const applyPeriod = (h: number): number => {
-    if ((evening || noon) && h < 12) return h + 12;
-    if (/صبح/.test(semi) && h === 12) return 0;
-    return h;
-  };
+  if (evening && h === 12) return 0;
+  if ((evening || noon) && h < 12) return h + 12;
+  if (/صبح/.test(semi) && h === 12) return 0;
+  return h;
+}
 
-  const colon = semi.match(/(\d{1,2})\s*:\s*(\d{1,2})/);
+function extractTime(rawSemi: string): TimePart | null {
+  const semi = rawSemi
+    .replace(/ساعت(\d)/g, "ساعت $1")
+    .replace(/(\d{1,2})\s*و\s*(\d{1,2})/g, "$1 و $2")
+    .replace(/(\d{1,2})دقیقه/g, "$1 دقیقه")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const colon = semi.match(/(?:ساعت\s+)?(\d{1,2})\s*:\s*(\d{1,2})/);
   if (colon) {
-    const h = applyPeriod(parseInt(colon[1], 10));
+    const h = applyClockPeriod(parseInt(colon[1], 10), semi);
     const min = parseInt(colon[2], 10);
     if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
       return { h, min, matched: colon[0] };
     }
   }
 
-  const bare = semi.match(
-    /ساعت\s*((?:\d{1,2})|(?:یک|یه|دو|سه|چهار|چار|پنج|شش|شیش|هفت|هشت|نه|ده|یازده|دوازده))(\s*و\s*نیم)?/,
-  );
-  if (bare) {
-    const rawH = /^\d+$/.test(bare[1]) ? parseInt(bare[1], 10) : (NUMBER_WORDS[bare[1]] ?? -1);
-    const h = applyPeriod(rawH);
-    const min = bare[2] ? 30 : 0;
-    if (h >= 0 && h <= 23) return { h, min, matched: bare[0] };
+  const tokens = tokensOf(semi);
+  const saatIdx = tokens.indexOf("ساعت");
+  if (saatIdx >= 0) {
+    const hour = parseFaClockInt(tokens, saatIdx + 1, 23);
+    if (hour) {
+      let i = skipPeriodTokens(tokens, hour.next);
+      let min = 0;
+      if (tokens[i] === "و") {
+        if (tokens[i + 1] === "نیم") {
+          min = 30;
+          i += 2;
+        } else if (tokens[i + 1] === "ربع") {
+          min = 15;
+          i += 2;
+        } else if (tokens[i + 1] === "سه" && tokens[i + 2] === "ربع") {
+          min = 45;
+          i += 3;
+        } else {
+          const minute = parseFaClockInt(tokens, i + 1, 59);
+          if (minute) {
+            min = minute.n;
+            i = minute.next;
+            if (tokens[i] === "دقیقه") i++;
+          }
+        }
+      }
+      i = skipPeriodTokens(tokens, i);
+      const h = applyClockPeriod(hour.n, semi);
+      if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+        return { h, min, matched: tokens.slice(saatIdx, i).join(" ") };
+      }
+    }
+  }
+
+  // «۲۲ و ۱۷ دقیقه» بدون گفتن کلمه‌ی ساعت
+  const loose = tokensOf(semi);
+  for (let i = 0; i < loose.length; i++) {
+    if (loose[i] === "ساعت") continue;
+    const hour = parseFaClockInt(loose, i, 23);
+    if (!hour || loose[hour.next] !== "و") continue;
+    const minute = parseFaClockInt(loose, hour.next + 1, 59);
+    if (!minute) continue;
+    let end = minute.next;
+    if (loose[end] !== "دقیقه") continue;
+    end++;
+    const h = applyClockPeriod(hour.n, semi);
+    if (h >= 0 && h <= 23) {
+      return { h, min: minute.n, matched: loose.slice(i, end).join(" ") };
+    }
   }
   return null;
 }
@@ -937,6 +1021,7 @@ function relativeDayOffset(norm: string): { days: number; matched: string } | nu
     return { days: 2, matched: /پس ?فردا/.exec(norm)?.[0] ?? "پسفردا" };
   }
   if (/فردا/.test(norm)) return { days: 1, matched: "فردا" };
+  if (/دیروز/.test(norm)) return { days: -1, matched: "دیروز" };
   const week = norm.match(/هفته (دیگه|بعد|اینده)/);
   if (week) return { days: 7, matched: week[0] };
   const month = norm.match(/ماه (دیگه|بعد|اینده)/);
@@ -1102,8 +1187,44 @@ function parseProductPriceEdit(raw: string, norm: string, ctx: AssistantContext)
     productPhrase: phrase,
     price: amount,
     candidates,
-    clearWinner: isClearWinner(candidates.map((c) => c.score)),
+    clearWinner: isClearProductWinner(candidates),
     applyAllHint: RE_APPLY_ALL.test(norm),
+  };
+}
+
+function looksLikeOpenReminders(raw: string, norm: string, now: number): boolean {
+  if (/یادم بنداز|یادم باشه|یادم نره|بیدارم کن|به یادم/.test(norm)) return false;
+  const hasNoun = /برنامه|یاداور|یادآوری|الارم|آلارم/.test(norm);
+  if (!hasNoun) return false;
+
+  const show =
+    /نشان(?:م)? بده|نشون(?:م)? بده|نمایش(?: بده)?|باز کن|بازکن|برو(?: به)?|ببینم|بیار|لیست/.test(
+      norm,
+    );
+  const plural = /(?:یاداور(?:ی)?|یادآوری|الارم|آلارم|برنامه)\s*ها/.test(norm);
+  const isProgram = /برنامه/.test(norm);
+  const time = extractTime(normalizeKeepSeparators(raw));
+  const day = !!(
+    relativeDayOffset(norm) ||
+    extractNumericJalali(normalizeKeepSeparators(raw)) ||
+    extractSpokenJalali(norm, now)
+  );
+
+  if (/بذار|بگذار|ثبت کن/.test(norm) && !show) return false;
+  if (time && !show && !plural && !isProgram) return false;
+  if (show) return true;
+  if (plural && (day || !time)) return true;
+  if (isProgram && (show || day || plural)) return true;
+  return false;
+}
+
+function parseOpenReminders(raw: string, ctx: AssistantContext): AssistantIntent {
+  const now = ctx.now ?? Date.now();
+  const when = extractWhen(raw, now, 12);
+  return {
+    kind: "open_reminders",
+    raw,
+    at: when.dateSpoken ? when.at : now,
   };
 }
 
@@ -1326,22 +1447,33 @@ function lookupBalance(raw: string, norm: string, customers: Customer[]): Assist
 
 /**
  * تشخیص نیت یک دستور صوتی. ترتیب بررسی مهم است:
- *   ۱) یادآوری
- *   ۲) باز کردن فاکتور — پیش از بدهی، چون «فاکتور آقای …» نام مشتری دارد
- *   ۳) ثبت فروش/سود دستی — پیش از سؤال، چون «امروز صد میلیون فروش داشتم» ثبت است نه پرسش
- *   ۴) سؤال گزارشی — پیش از «بدهی»، چون «چند تا بدهکار دارم؟» / «چقدر سود داشتم» فقط سؤال است
- *   ۵) ویرایش قیمت
- *   ۶) افزودن محصول به فهرست کالاها
- *   ۷) بدهی / طلبکاری / تسویه مشتری
- *   ۸) هزینه
- *   ۹) فاکتور فقط اگر کالا تطبیق شد یا جمله واقعاً دستور ثبت کالا باشد
- *   ۱۰) وگرنه unknown با راهنما — نه «کالایی پیدا نشد»
+ *   ۱) نمایش برنامه/یادآوری‌های یک روز — پیش از ثبت یادآوری
+ *   ۲) یادآوری
+ *   ۳) باز کردن فاکتور — پیش از بدهی، چون «فاکتور آقای …» نام مشتری دارد
+ *   ۴) ثبت فروش/سود دستی — پیش از سؤال، چون «امروز صد میلیون فروش داشتم» ثبت است نه پرسش
+ *   ۵) سؤال گزارشی — پیش از «بدهی»، چون «چند تا بدهکار دارم؟» / «چقدر سود داشتم» فقط سؤال است
+ *   ۶) ویرایش قیمت
+ *   ۷) افزودن محصول به فهرست کالاها
+ *   ۸) بدهی / طلبکاری / تسویه مشتری
+ *   ۹) هزینه
+ *   ۱۰) فاکتور فقط اگر کالا تطبیق شد یا جمله واقعاً دستور ثبت کالا باشد
+ *   ۱۱) وگرنه unknown با راهنما — نه «کالایی پیدا نشد»
  */
+export function splitAssistantCommands(text: string): string[] {
+  return text.split(/(?:[؛;\n]+|(?:^|\s)(?:دستور بعدی|و بعدش|و سپس)(?:[،,:]|\s)+)/u)
+    .map(command => command.trim()).filter(Boolean);
+}
+
 export function parseAssistantCommand(text: string, context: AssistantContext): AssistantIntent {
-  const raw = (text ?? "").trim();
+  const raw = (text ?? "").trim().replace(/^(?:(?:سلام|کامیکس|لطفاً|لطفا|میشه|می‌شه)[،,؟\s]+)+/u, "").trim();
   const norm = normalizeFa(raw);
   if (!norm) return { kind: "unknown", raw, reason: "چیزی شنیده نشد." };
 
+  if (/(?:^|\s)(?:ثبت نکن|اضافه نکن|لغو کن|بی خیال|بیخیال)(?:$|[\s،.!؟])/.test(norm)) {
+    return { kind: "unknown", raw, reason: "این دستور اجرا نشد." };
+  }
+  const now = context.now ?? Date.now();
+  if (looksLikeOpenReminders(raw, norm, now)) return parseOpenReminders(raw, context);
   if (RE_REMINDER.test(norm)) return parseReminder(raw, norm, context);
   if (RE_OPEN_INVOICE.test(norm)) return parseOpenInvoice(raw, norm, context);
   if (looksLikeManualLedger(norm)) return parseManualLedger(raw, norm, context);
@@ -1366,8 +1498,8 @@ export function parseAssistantCommand(text: string, context: AssistantContext): 
     };
   }
 
-  if (RE_PRICE_EDIT.test(norm)) return parseProductPriceEdit(raw, norm, context);
   if (looksLikeProductAdd(norm)) return parseProductAdd(raw, norm);
+  if (RE_PRICE_EDIT.test(norm)) return parseProductPriceEdit(raw, norm, context);
   if (
     RE_LEDGER.test(norm) ||
     RE_CREDITOR.test(norm) ||

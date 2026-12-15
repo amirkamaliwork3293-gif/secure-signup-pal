@@ -1,20 +1,29 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { supabase, PLAN_LABEL, PLAN_DURATION_LABEL, type SignupRequest, type UserProfile, type SubscriptionPlan } from "@/lib/supabase";
 import { formatJalaliDate, formatJalaliDateTime } from "@/lib/store";
-import { filterAndRankSearch, namesReferToSamePerson, personNameSearchFields } from "@/lib/search";
+import {
+  filterAndRankSearch,
+  identitySearchFields,
+  namesReferToSamePerson,
+  phonesLikelySame,
+} from "@/lib/search";
 import { openExternal, toIntlPhone } from "@/lib/openExternal";
 import { AuthGuard } from "@/components/AuthGuard";
 import { LandingEditor } from "@/components/admin/LandingEditor";
 import { useAuth } from "@/lib/AuthContext";
+import { profileAccessKind } from "@/lib/subscription-access";
+import { filterListedUsersByStatus, type AccountTrace, type AdminStatusFilter } from "@/lib/admin-users";
 import {
   approveSignupRequest, rejectSignupRequest, updateCardSettings,
   extendUserSubscription, deleteUserAccount, updatePlanPrices, getReceiptSignedUrl,
-  updatePlanConfigs, adminResetUserPassword, adminGetRequestsWithPhone, adminGetUserPhones,
+  updatePlanConfigs, adminResetUserPassword, adminGetRequestsWithPhone,
   adminClearSignupTempPassword,
   adminListPasswordResetRequests, adminAckPasswordReset,
-  type PasswordResetRequestRow,
+  adminListUserDataBackups, adminRestoreUserDataBackup, adminMergeAllUserDataBackups,
+  adminListAllUsers, adminLookupUser,
+  type PasswordResetRequestRow, type UserDataBackupPreview, type AdminLookupResult,
 } from "@/lib/auth.functions";
 import {
   DEFAULT_PLANS, normalizePlans, effectivePrice, isDiscountActive, type PlansConfig, type PlanConfig,
@@ -24,7 +33,7 @@ import {
   ShieldCheck, Users, RefreshCw, LogOut, Loader2, Check, X,
   CreditCard, Save, Trash2, CalendarClock, Inbox, Image as ImageIcon, Eye,
   Package, Power, Percent, Timer, Search, KeyRound, BellRing, Phone, MessageSquare,
-  Copy,
+  Copy, History,
 } from "lucide-react";
 
 export const Route = createFileRoute("/admin")({
@@ -37,6 +46,41 @@ export const Route = createFileRoute("/admin")({
 });
 
 type Tab = "requests" | "users" | "renewals" | "customers" | "plans" | "settings" | "landing" | "resets";
+
+function mergeAdminPhones(
+  fromAuth: Record<string, string | null>,
+  requests: SignupRequest[],
+): Record<string, string | null> {
+  const out: Record<string, string | null> = { ...fromAuth };
+  for (const r of requests) {
+    const u = r.username?.toLowerCase();
+    if (!u || !r.phone) continue;
+    if (!out[u]) out[u] = r.phone;
+  }
+  return out;
+}
+
+function AdminSearchBox({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <div className="relative">
+      <Search className="absolute right-3 top-2.5 h-4 w-4 text-muted-foreground" />
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="w-full rounded-xl border border-input bg-background py-2 pr-9 pl-3 text-sm outline-none focus:border-primary"
+      />
+    </div>
+  );
+}
 
 function AdminPage() {
   const { state, signOut } = useAuth();
@@ -54,7 +98,7 @@ function AdminPage() {
   const delUser = useServerFn(deleteUserAccount);
   const resetPwd = useServerFn(adminResetUserPassword);
   const getRequests = useServerFn(adminGetRequestsWithPhone);
-  const getPhones = useServerFn(adminGetUserPhones);
+  const getAllUsers = useServerFn(adminListAllUsers);
   const getResetReqs = useServerFn(adminListPasswordResetRequests);
 
   const fetchAll = async () => {
@@ -66,18 +110,18 @@ function AdminPage() {
     }
 
     setLoading(true);
-    const [requestsData, u, phoneMap, resets] = await Promise.all([
+    const [requestsData, listed, resets] = await Promise.all([
       getRequests(),
-      supabase.from("profiles").select("*").order("created_at", { ascending: false }),
-      getPhones().catch(() => ({} as Record<string, string | null>)),
+      getAllUsers(),
       getResetReqs().catch(() => [] as PasswordResetRequestRow[]),
     ]);
 
-    if (u.error) throw new Error(u.error.message);
-
-    setRequests((requestsData as unknown as SignupRequest[]) || []);
-    setUsers((u.data as UserProfile[]) || []);
-    setPhones((phoneMap as Record<string, string | null>) || {});
+    const reqs = (requestsData as unknown as SignupRequest[]) || [];
+    const listedUsers = ((listed as { users?: UserProfile[] } | null)?.users ?? []) as UserProfile[];
+    const listedPhones = ((listed as { phones?: Record<string, string | null> } | null)?.phones ?? {}) as Record<string, string | null>;
+    setRequests(reqs);
+    setUsers(listedUsers);
+    setPhones(mergeAdminPhones(listedPhones, reqs));
     setResetRequests((resets as PasswordResetRequestRow[]) || []);
     setLoading(false);
   };
@@ -95,8 +139,26 @@ function AdminPage() {
     catch (e: any) { alert(e?.message); }
     setActing(null);
   };
+  // نام کاربرانی که حسابشان همین حالا فعال است — درخواست «در انتظار» آن‌ها
+  // یعنی حساب خودکار فعال شده و فقط پرداخت باید بررسی شود.
+  const activeUsernames = useMemo(
+    () => new Set(users.filter((u) => u.status === "active").map((u) => u.username?.toLowerCase())),
+    [users],
+  );
   const handleReject = async (id: string) => {
-    if (!confirm("درخواست رد شود؟")) return;
+    const req = requests.find((r) => r.id === id);
+    const isLive =
+      req &&
+      (req as any).request_type !== "renewal" &&
+      activeUsernames.has(req.username?.toLowerCase());
+    if (
+      !confirm(
+        isLive
+          ? "این حساب الان فعال است. با رد درخواست، حساب کاربر غیرفعال می‌شود. ادامه می‌دهید؟"
+          : "درخواست رد شود؟",
+      )
+    )
+      return;
     setActing(id);
     try { await reject({ data: { id } }); await fetchAll(); }
     catch (e: any) { alert(e?.message); }
@@ -108,18 +170,30 @@ function AdminPage() {
     catch (e: any) { alert(e?.message); }
     setActing(null);
   };
-  const handleDelete = async (user: UserProfile) => {
-    if (!confirm(`کاربر «${user.username}» حذف شود؟`)) return;
-    setActing(user.id);
-    try { await delUser({ data: { user_id: user.id } }); await fetchAll(); }
-    catch (e: any) { alert(e?.message); }
-    setActing(null);
-  };
-
-  const handleResetPassword = async (user: UserProfile, newPassword: string): Promise<boolean> => {
+  const handleDelete = async (user: UserProfile, confirmUsername: string, adminPassword: string): Promise<boolean> => {
     setActing(user.id);
     try {
-      await resetPwd({ data: { user_id: user.id, new_password: newPassword } });
+      await delUser({
+        data: {
+          user_id: user.id,
+          confirm_username: confirmUsername,
+          admin_password: adminPassword,
+        },
+      });
+      await fetchAll();
+      return true;
+    } catch (e: any) {
+      alert(e?.message);
+      return false;
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const handleResetPassword = async (user: UserProfile, newPassword: string, adminPassword: string): Promise<boolean> => {
+    setActing(user.id);
+    try {
+      await resetPwd({ data: { user_id: user.id, new_password: newPassword, admin_password: adminPassword } });
       return true;
     } catch (e: any) {
       alert(e?.message);
@@ -130,8 +204,8 @@ function AdminPage() {
   };
 
   const pending = requests.filter((r) => r.status === "pending");
-  const activeUsers = users.filter((u) => u.status === "active");
-  const expiredUsers = users.filter((u) => u.status === "expired");
+  const activeUsers = users.filter((u) => profileAccessKind(u) === "active");
+  const expiredUsers = users.filter((u) => profileAccessKind(u) === "expired");
   const pendingResets = resetRequests.filter((r) => r.status === "pending");
 
   return (
@@ -181,7 +255,7 @@ function AdminPage() {
             { id: "resets" as Tab, label: `بازیابی رمز (${pendingResets.length})`, icon: KeyRound },
             { id: "renewals" as Tab, label: "تمدید‌ها", icon: BellRing },
             { id: "customers" as Tab, label: "مشتریان", icon: CalendarClock },
-            { id: "users" as Tab, label: "کاربران", icon: Users },
+            { id: "users" as Tab, label: `کاربران (${users.length})`, icon: Users },
             { id: "plans" as Tab, label: "پلن‌ها", icon: Package },
             { id: "settings" as Tab, label: "تنظیمات", icon: CreditCard },
             { id: "landing" as Tab, label: "معرفی", icon: ImageIcon },
@@ -212,6 +286,7 @@ function AdminPage() {
                 onApprove={handleApprove}
                 onReject={handleReject}
                 phones={phones}
+                activeUsernames={activeUsernames}
               />
             )}
             {tab === "resets" && (
@@ -260,15 +335,17 @@ function Stat({ label, value, color }: { label: string; value: number; color: st
 }
 
 function RequestsTab({
-  requests, acting, onApprove, onReject, phones,
+  requests, acting, onApprove, onReject, phones, activeUsernames,
 }: {
   requests: SignupRequest[];
   acting: string | null;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
   phones: Record<string, string | null>;
+  activeUsernames: Set<string | undefined>;
 }) {
   const [messageTarget, setMessageTarget] = useState<SignupRequest | null>(null);
+  const [searchQ, setSearchQ] = useState("");
   const clearTempPwd = useServerFn(adminClearSignupTempPassword);
   const [plansCfg, setPlansCfg] = useState<PlansConfig>(DEFAULT_PLANS);
 
@@ -281,6 +358,17 @@ function RequestsTab({
       .then(({ data }) => setPlansCfg(normalizePlans((data as any)?.plans)));
   }, []);
 
+  const filtered = filterAndRankSearch(requests, searchQ, (r) =>
+    identitySearchFields(
+      {
+        username: r.username,
+        first_name: r.first_name,
+        last_name: r.last_name,
+        phone: r.phone || phones[r.username?.toLowerCase()] || null,
+      },
+    ),
+  );
+
   if (requests.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
@@ -290,13 +378,25 @@ function RequestsTab({
     );
   }
   return (
-    <>
+    <div className="space-y-3">
+    <AdminSearchBox
+      value={searchQ}
+      onChange={setSearchQ}
+      placeholder="جستجوی نام، یوزرنیم یا شماره تلفن..."
+    />
+    {filtered.length === 0 && (
+      <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
+        درخواستی با این مشخصات پیدا نشد
+      </div>
+    )}
     <ul className="space-y-2">
-      {requests.map((r) => {
+      {filtered.map((r) => {
         const isActing = acting === r.id;
         const cfg = plansCfg[r.plan];
         const price = cfg ? effectivePrice(cfg, Date.now()) : 0;
         const isRenewal = (r as any).request_type === "renewal";
+        const isLive =
+          r.status === "pending" && !isRenewal && activeUsernames.has(r.username?.toLowerCase());
         return (
           <li key={r.id} className="rounded-2xl border border-border bg-card p-4">
             <div className="flex items-start justify-between gap-3">
@@ -338,9 +438,17 @@ function RequestsTab({
                     </span>
                   )}
                 </div>
-                <div className="mt-1 text-[11px] text-muted-foreground">
-                  ⚠️ قبل از تایید، مبلغ رسید را با مبلغ پلن انتخابی مقایسه کنید.
-                </div>
+                {isLive ? (
+                  <div className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    ⚡ حساب این کاربر خودکار فعال شده است (قابلیت‌های هوش مصنوعی تا تایید پرداخت
+                    بسته است). رسید را بررسی کنید: «تایید پرداخت» را بزنید یا اگر پرداخت معتبر نیست
+                    «رد و غیرفعال‌سازی».
+                  </div>
+                ) : (
+                  <div className="mt-1 text-[11px] text-muted-foreground">
+                    ⚠️ قبل از تایید، مبلغ رسید را با مبلغ پلن انتخابی مقایسه کنید.
+                  </div>
+                )}
               </div>
               <StatusBadge status={r.status} />
             </div>
@@ -373,7 +481,7 @@ function RequestsTab({
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-green-600 py-2 text-xs font-semibold text-white disabled:opacity-60"
                 >
                   {isActing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                  تایید کاربر
+                  {isLive ? "تایید پرداخت" : "تایید کاربر"}
                 </button>
                 <button
                   onClick={() => onReject(r.id)}
@@ -381,7 +489,7 @@ function RequestsTab({
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-destructive/10 py-2 text-xs font-semibold text-destructive hover:bg-destructive/20 disabled:opacity-60"
                 >
                   <X className="h-3.5 w-3.5" />
-                  رد درخواست
+                  {isLive ? "رد و غیرفعال‌سازی" : "رد درخواست"}
                 </button>
               </div>
             )}
@@ -431,7 +539,7 @@ function RequestsTab({
         onClose={() => setMessageTarget(null)}
       />
     )}
-    </>
+    </div>
   );
 }
 
@@ -496,59 +604,177 @@ function UsersTab({
   phones: Record<string, string | null>;
   acting: string | null;
   onExtend: (u: UserProfile, plan: SubscriptionPlan) => void;
-  onDelete: (u: UserProfile) => void;
-  onResetPassword: (u: UserProfile, newPassword: string) => Promise<boolean>;
+  onDelete: (u: UserProfile, confirmUsername: string, adminPassword: string) => Promise<boolean>;
+  onResetPassword: (u: UserProfile, newPassword: string, adminPassword: string) => Promise<boolean>;
 }) {
   const [searchQ, setSearchQ] = useState("");
   const [resetTarget, setResetTarget] = useState<UserProfile | null>(null);
   const [newPwd, setNewPwd] = useState("");
+  const [adminPwd, setAdminPwd] = useState("");
   const [pwdSaving, setPwdSaving] = useState(false);
   const [messageTarget, setMessageTarget] = useState<UserProfile | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<UserProfile | null>(null);
+  const [deleteUsername, setDeleteUsername] = useState("");
+  const [deleteAdminPwd, setDeleteAdminPwd] = useState("");
+  const [deleteSaving, setDeleteSaving] = useState(false);
+  const [backupTarget, setBackupTarget] = useState<UserProfile | null>(null);
+  const lookupFn = useServerFn(adminLookupUser);
+  const [extraUsers, setExtraUsers] = useState<UserProfile[]>([]);
+  const [extraPhones, setExtraPhones] = useState<Record<string, string | null>>({});
+  const [traces, setTraces] = useState<AccountTrace[]>([]);
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<AdminStatusFilter>("all");
 
-  const filtered = searchQ.trim()
-    ? users.filter((u) =>
-        u.username?.includes(searchQ) ||
-        u.first_name?.includes(searchQ) ||
-        u.last_name?.includes(searchQ),
-      )
-    : users;
+  const phoneOf = (u: UserProfile) =>
+    extraPhones[u.username?.toLowerCase()] || phones[u.username?.toLowerCase()] || null;
+
+  const pool = (() => {
+    const seen = new Set(users.map((u) => u.id));
+    return [...users, ...extraUsers.filter((u) => !seen.has(u.id))];
+  })();
+
+  const scoped = filterListedUsersByStatus(pool, statusFilter, (u) => profileAccessKind(u));
+
+  const filtered = filterAndRankSearch(scoped, searchQ, (u) =>
+    identitySearchFields(
+      { username: u.username, first_name: u.first_name, last_name: u.last_name },
+      phoneOf(u),
+    ),
+  );
+
+  const statusCounts: { id: AdminStatusFilter; label: string; n: number }[] = [
+    { id: "all", label: "همه", n: pool.length },
+    { id: "active", label: "فعال", n: pool.filter((u) => profileAccessKind(u) === "active").length },
+    { id: "expired", label: "منقضی", n: pool.filter((u) => profileAccessKind(u) === "expired").length },
+    { id: "pending", label: "در انتظار", n: pool.filter((u) => profileAccessKind(u) === "pending").length },
+    { id: "rejected", label: "رد شده", n: pool.filter((u) => profileAccessKind(u) === "rejected").length },
+  ];
+
+  useEffect(() => {
+    const q = searchQ.trim();
+    if (q.length < 2) {
+      setExtraUsers([]);
+      setExtraPhones({});
+      setTraces([]);
+      setLookupLoading(false);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setLookupLoading(true);
+      void lookupFn({ data: { query: q } })
+        .then((res) => {
+          const found = res as AdminLookupResult;
+          setExtraUsers((found.users ?? []) as UserProfile[]);
+          setExtraPhones(found.phones ?? {});
+          setTraces(found.traces ?? []);
+        })
+        .catch(() => {
+          setExtraUsers([]);
+          setTraces([]);
+        })
+        .finally(() => setLookupLoading(false));
+    }, 350);
+    return () => window.clearTimeout(t);
+    // lookupFn از useServerFn پایدار است؛ وابستگی به آن حلقهٔ رندر می‌سازد.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQ]);
 
   const handlePwdReset = async () => {
-    if (!resetTarget || newPwd.length < 6) return;
+    if (!resetTarget || newPwd.length < 8 || !adminPwd) return;
     setPwdSaving(true);
-    const ok = await onResetPassword(resetTarget, newPwd);
+    const ok = await onResetPassword(resetTarget, newPwd, adminPwd);
     setPwdSaving(false);
     if (!ok) return;
     setResetTarget(null);
     setNewPwd("");
+    setAdminPwd("");
     alert("رمز عبور با موفقیت تغییر کرد.");
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    if (deleteUsername.trim().toLowerCase() !== deleteTarget.username.toLowerCase()) {
+      alert("یوزرنیم واردشده مطابقت ندارد.");
+      return;
+    }
+    if (!deleteAdminPwd) {
+      alert("رمز ادمین را وارد کنید.");
+      return;
+    }
+    setDeleteSaving(true);
+    const ok = await onDelete(deleteTarget, deleteUsername, deleteAdminPwd);
+    setDeleteSaving(false);
+    if (!ok) return;
+    setDeleteTarget(null);
+    setDeleteUsername("");
+    setDeleteAdminPwd("");
   };
 
   return (
     <div className="space-y-3">
-      {/* Search */}
-      <div className="relative">
-        <Search className="absolute right-3 top-2.5 h-4 w-4 text-muted-foreground" />
-        <input
-          value={searchQ}
-          onChange={(e) => setSearchQ(e.target.value)}
-          placeholder="جستجوی نام یا یوزرنیم..."
-          className="w-full rounded-xl border border-input bg-background py-2 pr-9 pl-3 text-sm outline-none focus:border-primary"
-        />
+      <AdminSearchBox
+        value={searchQ}
+        onChange={setSearchQ}
+        placeholder="جستجوی نام، یوزرنیم یا شماره — همه حساب‌ها بدون سقف"
+      />
+      <div className="flex gap-1 overflow-x-auto">
+        {statusCounts.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            onClick={() => setStatusFilter(s.id)}
+            className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+              statusFilter === s.id
+                ? "bg-primary text-primary-foreground"
+                : "bg-muted text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {s.label} ({s.n.toLocaleString("fa-IR")})
+          </button>
+        ))}
       </div>
+      <div className="text-[11px] text-muted-foreground">
+        {users.length.toLocaleString("fa-IR")} حساب بارگذاری‌شده — فعال، منقضی، در انتظار و ردشده همه اینجاست
+        {searchQ.trim() || statusFilter !== "all" ? ` · ${filtered.length.toLocaleString("fa-IR")} نتیجه` : ""}
+        {lookupLoading ? " · در حال جستجو در سوپابیس..." : ""}
+      </div>
+
+      {traces.length > 0 && (
+        <div className="space-y-2 rounded-2xl border border-amber-500/40 bg-amber-500/5 p-3">
+          <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">ردپا در سوپابیس</div>
+          <ul className="space-y-1.5">
+            {traces.map((t, i) => (
+              <li key={`${t.source}-${t.created_at ?? i}-${t.username ?? i}`} className="text-[11px] leading-5">
+                <span className="font-medium">{t.title}</span>
+                <span className="text-muted-foreground"> — {t.detail}</span>
+                {t.created_at ? (
+                  <span className="text-muted-foreground"> ({formatJalaliDateTime(t.created_at)})</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {filtered.length === 0 && (
         <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
           <Users className="mx-auto mb-2 h-8 w-8 opacity-30" />
-          {users.length === 0 ? "کاربری ثبت نشده" : "کاربری یافت نشد"}
+          {lookupLoading
+            ? "در حال جستجو در همه حساب‌ها..."
+            : users.length === 0
+              ? "کاربری ثبت نشده"
+              : traces.length > 0
+                ? "حساب ورود زنده پیدا نشد؛ ردپاهای بالا را ببینید."
+                : "کاربری یافت نشد"}
         </div>
       )}
 
       <ul className="space-y-2">
         {filtered.map((u) => {
           const isActing = acting === u.id;
+          const access = profileAccessKind(u);
           const daysLeft = u.end_date
-            ? Math.max(0, Math.ceil((new Date(u.end_date).getTime() - Date.now()) / (24 * 60 * 60 * 1000)))
+            ? Math.ceil((new Date(u.end_date).getTime() - Date.now()) / (24 * 60 * 60 * 1000))
             : null;
           return (
             <li key={u.id} className="rounded-2xl border border-border bg-card p-4">
@@ -558,6 +784,16 @@ function UsersTab({
                     {u.first_name || "—"} {u.last_name || ""}
                     <span dir="ltr" className="ml-2 text-xs text-muted-foreground">@{u.username}</span>
                   </div>
+                  {phoneOf(u) ? (
+                    <div dir="ltr" className="mt-0.5 text-xs text-muted-foreground">
+                      {phoneOf(u)}
+                    </div>
+                  ) : null}
+                  {u.missing_profile ? (
+                    <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      پروفایل ناقص است — داده و تغییر رمز از همین‌جا ممکن است
+                    </div>
+                  ) : null}
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     {u.plan && (
                       <span className="rounded bg-primary/10 px-2 py-0.5 text-primary">{PLAN_LABEL[u.plan]}</span>
@@ -568,14 +804,14 @@ function UsersTab({
                         تا {formatJalaliDate(u.end_date)}
                         {daysLeft !== null && (
                           <span className={daysLeft < 7 ? "text-destructive" : ""}>
-                            {" "}({daysLeft} روز)
+                            {daysLeft <= 0 ? " (منقضی)" : ` (${daysLeft} روز)`}
                           </span>
                         )}
                       </span>
                     )}
                   </div>
                 </div>
-                <StatusBadge status={u.status} />
+                <StatusBadge status={access} />
               </div>
 
               <div className="mt-3">
@@ -603,7 +839,11 @@ function UsersTab({
                       </button>
                     ))}
                     <button
-                      onClick={() => onDelete(u)}
+                      onClick={() => {
+                        setDeleteTarget(u);
+                        setDeleteUsername("");
+                        setDeleteAdminPwd("");
+                      }}
                       disabled={isActing}
                       className="ml-auto grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                     >
@@ -611,11 +851,18 @@ function UsersTab({
                     </button>
                   </div>
                   <button
-                    onClick={() => { setResetTarget(u); setNewPwd(""); }}
+                    onClick={() => { setResetTarget(u); setNewPwd(""); setAdminPwd(""); }}
                     className="flex items-center gap-1.5 rounded-lg border border-border px-2 py-1.5 text-[11px] text-muted-foreground hover:bg-accent"
                   >
                     <KeyRound className="h-3 w-3" />
                     تغییر رمز عبور
+                  </button>
+                  <button
+                    onClick={() => setBackupTarget(u)}
+                    className="flex items-center gap-1.5 rounded-lg border border-border px-2 py-1.5 text-[11px] text-muted-foreground hover:bg-accent"
+                  >
+                    <History className="h-3 w-3" />
+                    بازیابی محصولات و فاکتورها
                   </button>
                 </div>
               )}
@@ -626,18 +873,18 @@ function UsersTab({
 
       {/* Password reset modal */}
       {resetTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/50 p-4" onClick={(e) => { if (e.target === e.currentTarget) { setResetTarget(null); setNewPwd(""); } }}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/50 p-4" onClick={(e) => { if (e.target === e.currentTarget) { setResetTarget(null); setNewPwd(""); setAdminPwd(""); } }}>
           <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-5 shadow-elegant">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-sm font-bold flex items-center gap-2">
                 <KeyRound className="h-4 w-4 text-primary" />
                 تغییر رمز — {resetTarget.username}
               </h3>
-              <button onClick={() => { setResetTarget(null); setNewPwd(""); }} className="grid h-7 w-7 place-items-center rounded-lg hover:bg-secondary">
+              <button onClick={() => { setResetTarget(null); setNewPwd(""); setAdminPwd(""); }} className="grid h-7 w-7 place-items-center rounded-lg hover:bg-secondary">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">رمز عبور جدید (حداقل ۶ کاراکتر)</label>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">رمز عبور جدید (حداقل ۸ کاراکتر، حرف و عدد)</label>
             <input
               type="password"
               value={newPwd}
@@ -647,9 +894,19 @@ function UsersTab({
               placeholder="••••••••"
               className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
             />
+            <label className="mb-1.5 mt-3 block text-xs font-medium text-muted-foreground">رمز فعلی پنل ادمین (تایید هویت)</label>
+            <input
+              type="password"
+              value={adminPwd}
+              onChange={(e) => setAdminPwd(e.target.value)}
+              dir="ltr"
+              autoComplete="current-password"
+              placeholder="رمز ادمین"
+              className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
+            />
             <button
               onClick={handlePwdReset}
-              disabled={pwdSaving || newPwd.length < 6}
+              disabled={pwdSaving || newPwd.length < 8 || !adminPwd}
               className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60"
             >
               {pwdSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
@@ -658,14 +915,227 @@ function UsersTab({
           </div>
         </div>
       )}
+
+      {/* Delete confirmation — بدون رمز ادمین و تطبیق یوزرنیم، حذف ممکن نیست */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/50 p-4" onClick={(e) => { if (e.target === e.currentTarget && !deleteSaving) { setDeleteTarget(null); setDeleteUsername(""); setDeleteAdminPwd(""); } }}>
+          <div className="w-full max-w-sm rounded-2xl border border-destructive/30 bg-card p-5 shadow-elegant">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-bold flex items-center gap-2 text-destructive">
+                <Trash2 className="h-4 w-4" />
+                حذف کاربر
+              </h3>
+              <button
+                onClick={() => { if (!deleteSaving) { setDeleteTarget(null); setDeleteUsername(""); setDeleteAdminPwd(""); } }}
+                className="grid h-7 w-7 place-items-center rounded-lg hover:bg-secondary"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mb-3 text-xs leading-6 text-muted-foreground">
+              حساب «{deleteTarget.first_name} {deleteTarget.last_name}» با یوزرنیم
+              {" "}<strong dir="ltr">{deleteTarget.username}</strong> برای همیشه حذف می‌شود.
+              حداکثر ۳ حذف در ۳۰ دقیقه مجاز است.
+            </p>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+              یوزرنیم را برای تایید تایپ کنید
+            </label>
+            <input
+              value={deleteUsername}
+              onChange={(e) => setDeleteUsername(e.target.value)}
+              dir="ltr"
+              autoFocus
+              placeholder={deleteTarget.username}
+              className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-destructive"
+            />
+            <label className="mb-1.5 mt-3 block text-xs font-medium text-muted-foreground">رمز پنل ادمین</label>
+            <input
+              type="password"
+              value={deleteAdminPwd}
+              onChange={(e) => setDeleteAdminPwd(e.target.value)}
+              dir="ltr"
+              autoComplete="current-password"
+              placeholder="رمز ادمین"
+              className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-destructive"
+            />
+            <button
+              onClick={() => void handleConfirmDelete()}
+              disabled={
+                deleteSaving ||
+                deleteUsername.trim().toLowerCase() !== deleteTarget.username.toLowerCase() ||
+                !deleteAdminPwd
+              }
+              className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-destructive py-2.5 text-sm font-semibold text-destructive-foreground disabled:opacity-60"
+            >
+              {deleteSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+              حذف قطعی حساب
+            </button>
+          </div>
+        </div>
+      )}
+      {backupTarget && (
+        <UserBackupModal user={backupTarget} onClose={() => setBackupTarget(null)} />
+      )}
       {/* Message modal — ارسال پیام به هر کاربر ثبت‌نامی (نه فقط تمدیدی‌ها) */}
       {messageTarget && (
         <MessageUserModal
           user={messageTarget}
-          phone={phones[messageTarget.username?.toLowerCase()] || null}
+          phone={phoneOf(messageTarget)}
           onClose={() => setMessageTarget(null)}
         />
       )}
+    </div>
+  );
+}
+
+function UserBackupModal({ user, onClose }: { user: UserProfile; onClose: () => void }) {
+  const listFn = useServerFn(adminListUserDataBackups);
+  const restoreFn = useServerFn(adminRestoreUserDataBackup);
+  const mergeAllFn = useServerFn(adminMergeAllUserDataBackups);
+  const [loading, setLoading] = useState(true);
+  const [live, setLive] = useState<UserDataBackupPreview | null>(null);
+  const [backups, setBackups] = useState<UserDataBackupPreview[]>([]);
+  const [error, setError] = useState("");
+  const [adminPwd, setAdminPwd] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const res = await listFn({ data: { user_id: user.id } });
+      setLive({ id: "live", created_at: "", ...res.live });
+      setBackups(res.backups);
+    } catch (e: unknown) {
+      setError((e as { message?: string })?.message || "خواندن نسخه‌ها ناموفق بود.");
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
+
+  const restore = async () => {
+    if (!picked) return;
+    if (!adminPwd) {
+      alert("رمز ادمین را وارد کنید.");
+      return;
+    }
+    if (!confirm("نسخه انتخاب‌شده با دادهٔ فعلی ادغام می‌شود. هیچ فاکتور یا کالایی پاک نمی‌شود. ادامه می‌دهید؟")) return;
+    setSaving(true);
+    try {
+      await restoreFn({ data: { user_id: user.id, backup_id: picked, admin_password: adminPwd } });
+      alert("بازیابی ادغامی انجام شد. کاربر اگر اپ را باز کند دادهٔ کامل‌تر را می‌بیند؛ از حساب خارج شدن لازم نیست.");
+      setAdminPwd("");
+      await load();
+    } catch (e: unknown) {
+      alert((e as { message?: string })?.message || "بازیابی ناموفق بود.");
+    }
+    setSaving(false);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/50 p-4" onClick={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-card p-5 shadow-elegant">
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="flex items-center gap-2 text-sm font-bold">
+            <History className="h-4 w-4 text-primary" />
+            بازیابی داده — {user.first_name} {user.last_name}
+          </h3>
+          <button onClick={onClose} className="grid h-7 w-7 place-items-center rounded-lg hover:bg-secondary">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <p className="mb-3 text-[11px] leading-6 text-muted-foreground">
+          نسخه‌های خودکار حدود هر ۶ ساعت ذخیره می‌شوند. بازیابی همیشه ادغامی است: کالای جدید کاربر پاک نمی‌شود. اگر بعد از حمله داده برگشته، «ادغام همه نسخه‌ها» را بزنید.
+        </p>
+        {loading && (
+          <div className="flex justify-center py-8">
+            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          </div>
+        )}
+        {error && <div className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</div>}
+        {!loading && !error && (
+          <div className="space-y-3">
+            {live && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-xs">
+                <div className="mb-1 font-semibold text-amber-800 dark:text-amber-300">وضعیت فعلی (زنده)</div>
+                <div className="text-muted-foreground">{live.product_count} کالا · {live.invoice_count} فاکتور</div>
+                <div className="mt-1 leading-5">{live.sample_names.slice(0, 6).join("، ") || "—"}</div>
+              </div>
+            )}
+            {backups.length === 0 && (
+              <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+                نسخهٔ پشتیبان ابری برای این کاربر پیدا نشد. اگر بک‌آپ روزانه سوپابیس دارید، از آنجا قابل برگشت است.
+              </div>
+            )}
+            <ul className="space-y-2">
+              {backups.map((b) => (
+                <li key={b.id}>
+                  <button
+                    type="button"
+                    onClick={() => setPicked(b.id)}
+                    className={`w-full rounded-xl border p-3 text-right text-xs ${
+                      picked === b.id ? "border-primary bg-primary/5" : "border-border bg-background hover:bg-accent"
+                    }`}
+                  >
+                    <div className="font-medium">{formatJalaliDateTime(b.created_at)}</div>
+                    <div className="mt-0.5 text-muted-foreground">{b.product_count} کالا · {b.invoice_count} فاکتور</div>
+                    <div className="mt-1 leading-5 text-muted-foreground">{b.sample_names.slice(0, 6).join("، ") || "—"}</div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {backups.length > 0 && (
+              <>
+                <input
+                  type="password"
+                  value={adminPwd}
+                  onChange={(e) => setAdminPwd(e.target.value)}
+                  dir="ltr"
+                  autoComplete="current-password"
+                  placeholder="رمز پنل ادمین"
+                  className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
+                />
+                <button
+                  type="button"
+                  disabled={!picked || !adminPwd || saving}
+                  onClick={() => void restore()}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60"
+                >
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <History className="h-4 w-4" />}
+                  بازگرداندن نسخه انتخاب‌شده (ادغام)
+                </button>
+                <button
+                  type="button"
+                  disabled={!adminPwd || saving}
+                  onClick={() => {
+                    if (!adminPwd) return;
+                    if (!confirm("همهٔ نسخه‌های پشتیبان با وضعیت فعلی ادغام می‌شوند. چیزی پاک نمی‌شود. ادامه؟")) return;
+                    setSaving(true);
+                    void mergeAllFn({ data: { user_id: user.id, admin_password: adminPwd } })
+                      .then((res) => {
+                        alert(`ادغام انجام شد: ${res.product_count} کالا، ${res.invoice_count} فاکتور.`);
+                        setAdminPwd("");
+                        return load();
+                      })
+                      .catch((e: unknown) => {
+                        alert((e as { message?: string })?.message || "ادغام ناموفق بود.");
+                      })
+                      .finally(() => setSaving(false));
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-primary/40 py-2.5 text-sm font-semibold text-primary disabled:opacity-60"
+                >
+                  ادغام امن همه نسخه‌ها
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -1156,6 +1626,7 @@ function RenewalsTab({
 }) {
   const [subTab, setSubTab] = useState<"expiring" | "history">("expiring");
   const [detailTarget, setDetailTarget] = useState<SignupRequest | null>(null);
+  const [searchQ, setSearchQ] = useState("");
   const now = Date.now();
   const DAY = 24 * 60 * 60 * 1000;
 
@@ -1175,6 +1646,29 @@ function RenewalsTab({
     .filter((r) => (r as any).request_type === "renewal")
     .slice()
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const visibleRows = filterAndRankSearch(rows, searchQ, (r) =>
+    identitySearchFields(
+      { username: r.u.username, first_name: r.u.first_name, last_name: r.u.last_name },
+      r.phone,
+    ),
+  );
+  const visibleRenewals = filterAndRankSearch(renewalRequests, searchQ, (r) =>
+    identitySearchFields({
+      username: r.username,
+      first_name: r.first_name,
+      last_name: r.last_name,
+      phone: r.phone || phones[r.username?.toLowerCase()] || null,
+    }),
+  );
+
+  const searchBox = (
+    <AdminSearchBox
+      value={searchQ}
+      onChange={setSearchQ}
+      placeholder="جستجوی نام، یوزرنیم یا شماره تلفن..."
+    />
+  );
 
   const subTabSwitcher = (
     <div className="mb-3 flex gap-1 rounded-xl bg-muted p-1">
@@ -1199,14 +1693,15 @@ function RenewalsTab({
     return (
       <div className="space-y-3">
         {subTabSwitcher}
-        {renewalRequests.length === 0 ? (
+        {searchBox}
+        {visibleRenewals.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
             <BellRing className="mx-auto mb-2 h-8 w-8 opacity-30" />
-            هنوز هیچ تمدیدی ثبت نشده است.
+            {renewalRequests.length === 0 ? "هنوز هیچ تمدیدی ثبت نشده است." : "موردی با این جستجو پیدا نشد."}
           </div>
         ) : (
           <ul className="space-y-2">
-            {renewalRequests.map((r) => (
+            {visibleRenewals.map((r) => (
               <li
                 key={r.id}
                 onClick={() => setDetailTarget(r)}
@@ -1245,6 +1740,7 @@ function RenewalsTab({
     return (
       <div className="space-y-3">
         {subTabSwitcher}
+        {searchBox}
         <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
           <BellRing className="mx-auto mb-2 h-8 w-8 opacity-30" />
           فعلا کاربری در آستانه تمدید یا منقضی وجود ندارد.
@@ -1266,11 +1762,17 @@ function RenewalsTab({
   return (
     <div className="space-y-3">
       {subTabSwitcher}
+      {searchBox}
       <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-800 dark:text-amber-300">
         نمایش کاربرانی که اشتراکشان تا ۷ روز آینده تمام می‌شود یا منقضی شده — جهت یادآوری تمدید.
       </div>
+      {visibleRows.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+          کاربری با این جستجو پیدا نشد.
+        </div>
+      ) : (
       <ul className="space-y-2">
-        {rows.map(({ u, daysLeft, phone }) => {
+        {visibleRows.map(({ u, daysLeft, phone }) => {
           const expired = daysLeft <= 0;
           const msg = buildMsg(u, daysLeft);
           const encoded = encodeURIComponent(msg);
@@ -1335,6 +1837,7 @@ function RenewalsTab({
           );
         })}
       </ul>
+      )}
     </div>
   );
 }
@@ -1352,17 +1855,27 @@ function CustomersTab({
   const [from, setFrom] = useState(defaultFrom);
   const [to, setTo] = useState(defaultTo);
   const [detailTarget, setDetailTarget] = useState<SignupRequest | null>(null);
+  const [searchQ, setSearchQ] = useState("");
 
   const fromMs = from ? new Date(from).getTime() : -Infinity;
   const toMs = to ? new Date(to).getTime() : Infinity;
 
-  const rows = requests
+  const dated = requests
     .filter((r) => {
       const t = new Date(r.created_at).getTime();
       return t >= fromMs && t <= toMs;
     })
     .slice()
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const rows = filterAndRankSearch(dated, searchQ, (r) =>
+    identitySearchFields({
+      username: r.username,
+      first_name: r.first_name,
+      last_name: r.last_name,
+      phone: r.phone || phones[r.username?.toLowerCase()] || null,
+    }),
+  );
 
   const profileByUsername = new Map(users.map((u) => [u.username?.toLowerCase(), u]));
 
@@ -1395,10 +1908,16 @@ function CustomersTab({
         </div>
       </div>
 
+      <AdminSearchBox
+        value={searchQ}
+        onChange={setSearchQ}
+        placeholder="جستجوی نام، یوزرنیم یا شماره تلفن..."
+      />
+
       {rows.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
           <Search className="mx-auto mb-2 h-8 w-8 opacity-30" />
-          موردی در این بازه یافت نشد.
+          {dated.length === 0 ? "موردی در این بازه یافت نشد." : "موردی با این جستجو پیدا نشد."}
         </div>
       ) : (
         <ul className="space-y-2">
@@ -1433,7 +1952,7 @@ function CustomersTab({
                       </span>
                       <span>{formatJalaliDateTime(r.created_at)}</span>
                       {phone && <span dir="ltr" className="rounded bg-secondary px-2 py-0.5">{phone}</span>}
-                      {profile && <StatusBadge status={profile.status} />}
+                      {profile && <StatusBadge status={profileAccessKind(profile)} />}
                     </div>
                   </div>
                 </div>
@@ -1523,12 +2042,9 @@ function CustomerDetailDialog({
   );
 }
 
-function normalizeIranPhoneClient(p: string | null | undefined): string {
-  return (p || "").replace(/\s+/g, "").replace(/^\+98/, "0").replace(/^98/, "0");
-}
-
 function generateSimplePassword() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  const n = String(Math.floor(1000 + Math.random() * 9000));
+  return `Kamix${n}`;
 }
 
 async function copyToClipboard(text: string) {
@@ -1541,14 +2057,10 @@ async function copyToClipboard(text: string) {
 }
 
 function userSearchFields(u: UserProfile, phone: string | null | undefined) {
-  return [
-    u.username,
-    u.first_name,
-    u.last_name,
-    `${u.first_name || ""} ${u.last_name || ""}`.trim(),
-    phone || "",
-    ...personNameSearchFields({ firstName: u.first_name || "", lastName: u.last_name || "" }),
-  ];
+  return identitySearchFields(
+    { username: u.username, first_name: u.first_name, last_name: u.last_name },
+    phone,
+  );
 }
 
 function PasswordResetsTab({
@@ -1563,17 +2075,18 @@ function PasswordResetsTab({
   users: UserProfile[];
   phones: Record<string, string | null>;
   signupRequests: SignupRequest[];
-  onResetPassword: (u: UserProfile, newPassword: string) => Promise<boolean>;
+  onResetPassword: (u: UserProfile, newPassword: string, adminPassword: string) => Promise<boolean>;
   onRefresh: () => void;
 }) {
   const [query, setQuery] = useState("");
 
-  const filtered = filterAndRankSearch(requests, query, (r) => [
-    r.first_name,
-    r.last_name,
-    `${r.first_name} ${r.last_name}`,
-    r.phone,
-  ]);
+  const filtered = filterAndRankSearch(requests, query, (r) =>
+    identitySearchFields({
+      first_name: r.first_name,
+      last_name: r.last_name,
+      phone: r.phone,
+    }),
+  );
   const pending = filtered.filter((r) => r.status === "pending");
   const done = filtered.filter((r) => r.status !== "pending");
 
@@ -1591,15 +2104,11 @@ function PasswordResetsTab({
       <p className="rounded-xl border border-border bg-card px-3 py-2 text-[11px] leading-6 text-muted-foreground">
         کاربر را با نام یا شماره پیدا کنید، یوزرنیم را ببینید، رمز جدید بگذارید و با پیامک نیمه‌دستی برایش بفرستید. رمز قبلی به‌خاطر امنیت قابل نمایش نیست.
       </p>
-      <div className="relative">
-        <Search className="absolute right-3 top-2.5 h-4 w-4 text-muted-foreground" />
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="جستجوی درخواست: نام، نام خانوادگی یا شماره..."
-          className="w-full rounded-xl border border-input bg-background py-2 pr-9 pl-3 text-sm outline-none focus:border-primary"
-        />
-      </div>
+      <AdminSearchBox
+        value={query}
+        onChange={setQuery}
+        placeholder="جستجوی نام یا شماره تلفن..."
+      />
       {filtered.length === 0 && (
         <div className="rounded-2xl border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
           درخواستی با این مشخصات پیدا نشد
@@ -1654,13 +2163,14 @@ function PasswordResetCard({
   users: UserProfile[];
   phones: Record<string, string | null>;
   signupRequests: SignupRequest[];
-  onResetPassword: (u: UserProfile, newPassword: string) => Promise<boolean>;
+  onResetPassword: (u: UserProfile, newPassword: string, adminPassword: string) => Promise<boolean>;
   onRefresh: () => void;
 }) {
   const ackFn = useServerFn(adminAckPasswordReset);
   const [picked, setPicked] = useState<UserProfile | null>(null);
   const [userQ, setUserQ] = useState("");
   const [newPwd, setNewPwd] = useState("");
+  const [adminPwd, setAdminPwd] = useState("");
   const [shownPwd, setShownPwd] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [smsOpen, setSmsOpen] = useState(false);
@@ -1668,9 +2178,7 @@ function PasswordResetCard({
 
   const phoneOf = (u: UserProfile) => phones[u.username?.toLowerCase()] || null;
 
-  const phoneMatches = users.filter(
-    (u) => normalizeIranPhoneClient(phoneOf(u)) === normalizeIranPhoneClient(r.phone) && normalizeIranPhoneClient(r.phone),
-  );
+  const phoneMatches = users.filter((u) => phonesLikelySame(phoneOf(u), r.phone));
   const nameMatches = users.filter((u) =>
     namesReferToSamePerson(
       { firstName: r.first_name, lastName: r.last_name },
@@ -1711,8 +2219,12 @@ function PasswordResetCard({
   };
 
   const applyPassword = async () => {
-    if (!picked || newPwd.length < 6) {
-      alert("کاربر را انتخاب کنید و رمز جدید حداقل ۶ کاراکتر باشد.");
+    if (!picked || newPwd.length < 8 || !/[a-zA-Z]/.test(newPwd) || !/\d/.test(newPwd)) {
+      alert("کاربر را انتخاب کنید و رمز جدید حداقل ۸ کاراکتر، با حرف و عدد باشد.");
+      return;
+    }
+    if (!adminPwd) {
+      alert("رمز پنل ادمین را وارد کنید.");
       return;
     }
     if (picked.username === "amirkamali") {
@@ -1720,10 +2232,11 @@ function PasswordResetCard({
       return;
     }
     setBusy(true);
-    const ok = await onResetPassword(picked, newPwd);
+    const ok = await onResetPassword(picked, newPwd, adminPwd);
     setBusy(false);
     if (!ok) return;
     setShownPwd(newPwd);
+    setAdminPwd("");
   };
 
   const markDone = async () => {
@@ -1859,7 +2372,7 @@ function PasswordResetCard({
                   value={newPwd}
                   onChange={(e) => setNewPwd(e.target.value)}
                   dir="ltr"
-                  placeholder="رمز جدید (حداقل ۶ کاراکتر)"
+                  placeholder="رمز جدید (حداقل ۸ کاراکتر، حرف و عدد)"
                   className="min-w-0 flex-1 rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
                 />
                 <button
@@ -1870,9 +2383,18 @@ function PasswordResetCard({
                   تولید
                 </button>
               </div>
+              <input
+                type="password"
+                value={adminPwd}
+                onChange={(e) => setAdminPwd(e.target.value)}
+                dir="ltr"
+                autoComplete="current-password"
+                placeholder="رمز فعلی پنل ادمین (تایید هویت)"
+                className="w-full rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+              />
               <button
                 type="button"
-                disabled={busy || newPwd.length < 6}
+                disabled={busy || newPwd.length < 8 || !adminPwd}
                 onClick={() => void applyPassword()}
                 className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-primary py-2 text-xs font-semibold text-primary-foreground disabled:opacity-60"
               >

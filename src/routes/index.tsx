@@ -1,6 +1,6 @@
 import { AuthGuard } from "@/components/AuthGuard";
 import { createFileRoute } from "@tanstack/react-router";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useState, useEffect } from "react";
 
 const HOME_URL = "https://kamixapp.ir/";
 
@@ -33,8 +33,15 @@ export const Route = createFileRoute("/")({
 });
 
 function HomePage() {
+  const [afterPayment,setAfterPayment] = useState(false);
+  useEffect(()=>{setAfterPayment(new URLSearchParams(location.search).get("checkout")==="success");},[]);
   return (
     <AuthGuard>
+      {afterPayment && <aside className="mx-auto flex max-w-xl flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-4 text-sm">
+        <span>به کامیکس خوش آمدید. می‌توانید همین‌جا از نسخه وب استفاده کنید.</span>
+        <a className="font-semibold text-primary" href="/kamali-accounting.apk" download>دانلود مستقیم اپ اندروید</a>
+        <button onClick={()=>setAfterPayment(false)} aria-label="بستن پیام">بستن</button>
+      </aside>}
       <Suspense
         fallback={
           <div className="flex min-h-screen items-center justify-center bg-background">

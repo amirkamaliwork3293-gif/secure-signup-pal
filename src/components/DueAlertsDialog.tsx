@@ -140,16 +140,23 @@ export function DueAlertsDialog({ includeReminders = true }: { includeReminders?
     heading?: string;
     presetText?: string;
   } | null>(null);
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    const t = setInterval(() => setTick((v) => v + 1), 30_000);
-    return () => clearInterval(t);
-  }, []);
+    const now = Date.now();
+    const upcoming = includeReminders
+      ? reminderList
+          .filter((r) => !r.done && r.dueAt > now)
+          .sort((a, b) => a.dueAt - b.dueAt)[0]
+      : undefined;
+    const delay = upcoming ? Math.max(250, Math.min(30_000, upcoming.dueAt - now + 80)) : 30_000;
+    const t = window.setTimeout(() => setTick((v) => v + 1), delay);
+    return () => window.clearTimeout(t);
+  }, [reminderList, includeReminders, tick]);
 
   const due = useMemo(
     () => collectAlerts(reminderList, customerList, dismissed, includeReminders),
-    [reminderList, customerList, dismissed, includeReminders],
+    [reminderList, customerList, dismissed, includeReminders, tick],
   );
 
   useEffect(() => {
@@ -268,7 +275,11 @@ export function DueAlertsDialog({ includeReminders = true }: { includeReminders?
                 <>
                   <button
                     type="button"
-                    onClick={() => remindersStore.markDone(current.reminder.id)}
+                    onClick={() => {
+                      // اگر ذخیره ممکن نبود (مثلاً حساب فقط‌خواندنی)، دست‌کم تا پایان امروز
+                      // دوباره مزاحم کاربر نشود.
+                      if (!remindersStore.markDone(current.reminder.id)) dismissCurrent();
+                    }}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2.5 text-xs font-semibold text-white"
                   >
                     <Check className="h-3.5 w-3.5" />
@@ -276,12 +287,12 @@ export function DueAlertsDialog({ includeReminders = true }: { includeReminders?
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      remindersStore.update({
-                        ...current.reminder,
-                        dueAt: Date.now() + SNOOZE_MINUTES * 60_000,
-                      })
-                    }
+                    onClick={() => {
+                      // از نسخهٔ فعلی حافظه؛ یادآوری‌ای که در این فاصله انجام شده دوباره باز نمی‌شود
+                      if (!remindersStore.snooze(current.reminder.id, SNOOZE_MINUTES)) {
+                        dismissCurrent();
+                      }
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-border px-3 py-2.5 text-xs"
                   >
                     <Clock className="h-3.5 w-3.5" />۱ ساعت بعد

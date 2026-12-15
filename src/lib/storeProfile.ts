@@ -1,16 +1,25 @@
 import { supabase } from "@/integrations/supabase/client";
+import { OfflineWriteError, assertOnlineServerWrite } from "@/lib/online-status";
+import { readDisplayJson, writeDisplayJson } from "@/lib/offline-cache";
 
 /** خطای اختصاصی برای پلن منقضی‌شده‌ی صاحب فروشگاه. */
 export class StoreSubscriptionExpiredError extends Error {
-  constructor() { super("SUBSCRIPTION_EXPIRED"); this.name = "StoreSubscriptionExpiredError"; }
+  constructor() {
+    super("SUBSCRIPTION_EXPIRED");
+    this.name = "StoreSubscriptionExpiredError";
+  }
 }
 
 async function ownerActive(userId: string): Promise<boolean> {
   try {
-    const { data, error } = await (supabase as any).rpc("is_subscription_active", { _user_id: userId });
+    const { data, error } = await (supabase as any).rpc("is_subscription_active", {
+      _user_id: userId,
+    });
     if (error) return true;
     return data === true;
-  } catch { return true; }
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -103,6 +112,7 @@ type StoreProfileRow = {
  *  - خطای واقعی شبکه (فقط در این حالت پیام اینترنت)
  */
 export function storeErrorMessage(e: unknown): string {
+  if (e instanceof OfflineWriteError) return e.message;
   const err = (e ?? {}) as SbError & { error_description?: string };
   const code = (err?.code ?? "").toString();
   const text = `${err?.message ?? ""} ${err?.details ?? ""} ${err?.hint ?? ""}`.trim();
@@ -137,10 +147,10 @@ export function storeErrorMessage(e: unknown): string {
 
 /** انتشار/به‌روزرسانی پروفایل عمومی فروشگاه برای کاربر جاری. */
 export async function publishStoreProfile(userId: string, p: PublicStoreProfile): Promise<void> {
+  assertOnlineServerWrite();
   // فیلتر آدرس‌های نامعتبر (blob:/data:/خالی) — این‌ها فقط روی مرورگر آپلودکننده کار می‌کنند
   // و برای مشتری‌ها قابل بارگذاری نیستند. فقط URLهای واقعی http(s) ذخیره می‌شوند.
-  const isPublicUrl = (u?: string | null) =>
-    !!u && /^https?:\/\//i.test(u.trim());
+  const isPublicUrl = (u?: string | null) => !!u && /^https?:\/\//i.test(u.trim());
   const safeLogo = isPublicUrl(p.logoUrl) ? p.logoUrl!.trim() : null;
   const safePortfolio = (p.portfolioImages ?? [])
     .map((x) => x.trim())
@@ -180,42 +190,52 @@ export async function publishStoreProfile(userId: string, p: PublicStoreProfile)
 
 /** خواندن پروفایل عمومی یک فروشگاه با شناسه‌ی کاربر (بدون نیاز به ورود). */
 export async function fetchStoreProfile(userId: string): Promise<PublicStoreProfile | null> {
-  if (!(await ownerActive(userId))) {
-    throw new StoreSubscriptionExpiredError();
+  const cacheKey = `kamix.storeprofile.display.v1:${userId}`;
+  try {
+    if (!(await ownerActive(userId))) {
+      throw new StoreSubscriptionExpiredError();
+    }
+    const { data, error } = await sb
+      .from("store_profiles")
+      .select("*")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error) {
+      console.error("[storeProfile] fetch error:", {
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        userId,
+      });
+      throw error;
+    }
+    if (!data) return null;
+    const isPublic = (u?: string | null) => !!u && /^https?:\/\//i.test(u);
+    const profile: PublicStoreProfile = {
+      shopName: data.shop_name ?? undefined,
+      address: data.address ?? undefined,
+      phones: data.phones ?? [],
+      hours: data.hours ?? undefined,
+      socials: data.socials ?? {},
+      description: data.description ?? undefined,
+      logoUrl: isPublic(data.logo_url) ? data.logo_url! : undefined,
+      portfolioImages: Array.isArray(data.portfolio_images)
+        ? data.portfolio_images.filter((x) => isPublic(x))
+        : [],
+    };
+    writeDisplayJson(cacheKey, profile);
+    return profile;
+  } catch (e) {
+    if (e instanceof StoreSubscriptionExpiredError) throw e;
+    const cached = readDisplayJson<PublicStoreProfile>(cacheKey);
+    if (cached) return cached;
+    throw e;
   }
-  const { data, error } = await sb
-    .from("store_profiles")
-    .select("*")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error) {
-    console.error("[storeProfile] fetch error:", {
-      code: error.code,
-      message: error.message,
-      details: error.details,
-      userId,
-    });
-    throw error;
-  }
-  if (!data) return null;
-  const isPublic = (u?: string | null) => !!u && /^https?:\/\//i.test(u);
-  return {
-    shopName: data.shop_name ?? undefined,
-    address: data.address ?? undefined,
-    phones: data.phones ?? [],
-    hours: data.hours ?? undefined,
-    socials: data.socials ?? {},
-    description: data.description ?? undefined,
-    // آدرس‌های blob:/data: فقط روی مرورگر آپلودکننده کار می‌کنند؛ برای بقیه‌ی کاربران نادیده گرفته می‌شوند.
-    logoUrl: isPublic(data.logo_url) ? data.logo_url! : undefined,
-    portfolioImages: Array.isArray(data.portfolio_images)
-      ? data.portfolio_images.filter((x) => isPublic(x))
-      : [],
-  };
 }
 
 /** آپلود لوگوی فروشگاه در باکت عمومی و بازگرداندن URL عمومی. */
 export async function uploadStoreLogo(userId: string, file: File): Promise<string> {
+  assertOnlineServerWrite();
   const { prepareImageUpload, CACHE_ONE_WEEK } = await import("@/lib/imageCompress");
   // لوگو: ابعاد کوچک‌تر برای صرفه‌جویی بیشتر (پیش‌تنظیم استاندارد «logo»)
   const compressed = await prepareImageUpload(file, "logo");
@@ -245,7 +265,9 @@ export async function uploadStoreLogo(userId: string, file: File): Promise<strin
     throw res.error;
   }
   // باکت خصوصی است؛ از URL امضاشده با اعتبار طولانی استفاده می‌کنیم (۱۰ سال)
-  const signed = await sb.storage.from("store-assets").createSignedUrl(path, 60 * 60 * 24 * 365 * 10);
+  const signed = await sb.storage
+    .from("store-assets")
+    .createSignedUrl(path, 60 * 60 * 24 * 365 * 10);
   if (signed.error || !signed.data) {
     console.error("[storeProfile] sign url error:", signed.error);
     throw signed.error ?? new Error("امکان ساخت لینک تصویر فراهم نشد.");
@@ -255,6 +277,7 @@ export async function uploadStoreLogo(userId: string, file: File): Promise<strin
 
 /** آپلود یک تصویر نمونه‌کار در باکت `store-assets` و بازگرداندن URL امضاشده‌ی طولانی‌مدت. */
 export async function uploadPortfolioImage(userId: string, file: File): Promise<string> {
+  assertOnlineServerWrite();
   const { prepareImageUpload, CACHE_ONE_YEAR } = await import("@/lib/imageCompress");
   const compressed = await prepareImageUpload(file, "content");
   const ext =

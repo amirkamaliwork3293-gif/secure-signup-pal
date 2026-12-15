@@ -6,6 +6,7 @@ import { settings, storePublicUrl } from "@/lib/store";
 import { PAPER_SIZES, type PaperSize } from "@/lib/print";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/lib/AuthContext";
+import { authUserId, authProfileUsername } from "@/lib/subscription-access";
 import {
   publishStoreProfile,
   uploadStoreLogo,
@@ -14,7 +15,9 @@ import {
   storeErrorMessage,
 } from "@/lib/storeProfile";
 import { openExternal } from "@/lib/openExternal";
+import { OfflineWriteError, requireOnlineWrite } from "@/lib/online-status";
 import { ApkDownloadButton } from "@/components/ApkDownloadButton";
+import { ReceiptSettingsCard } from "@/components/ReceiptSettingsCard";
 import {
   Settings,
   Save,
@@ -50,7 +53,7 @@ export const Route = createFileRoute("/settings")({
 
 function SettingsPageInner() {
   const { state: authState } = useAuth();
-  const meId = authState.status === "authenticated" ? authState.session.user.id : null;
+  const meId = authUserId(authState);
   const [appSettings, setSettings] = settings.useAll();
   const [shopName, setShopName] = useState(appSettings.shopName);
   const [invoiceFontSize, setInvoiceFontSize] = useState(appSettings.invoiceFontSize ?? 13);
@@ -71,6 +74,7 @@ function SettingsPageInner() {
   const [saved, setSaved] = useState(false);
 
   const save = async () => {
+    if (!requireOnlineWrite()) return;
     const nextName = shopName.trim() || "فروشگاه من";
     setSettings({
       ...appSettings,
@@ -215,9 +219,13 @@ function SettingsPageInner() {
             ))}
           </div>
           <p className="mt-1.5 text-[11px] leading-5 text-muted-foreground">
-            هنگام پرینت هم می‌توانید کاغذ را عوض کنید. متن فاکتور روی برگه انتخابی در یک صفحه جا می‌گیرد.
+            هنگام پرینت هم می‌توانید کاغذ را عوض کنید. پیش‌نمایش داخل برنامه همیشه
+            خوانا است؛ فاکتورهای بلند در چاپ چند صفحه می‌شوند تا نوشته ریز نشود.
           </p>
         </div>
+
+        {/* چاپ فیش — عرض کاغذ، حاشیه، قلم، بخش‌ها و چاپ آزمایشی */}
+        <ReceiptSettingsCard />
 
         {/* طراح فاکتور */}
         <Link
@@ -432,8 +440,7 @@ function Group({
 
 function ChangePasswordSection() {
   const { state } = useAuth();
-  const username =
-    state.status === "authenticated" || state.status === "expired" ? state.profile.username : "";
+  const username = authProfileUsername(state);
 
   const [open, setOpen] = useState(false);
   const [currentPass, setCurrentPass] = useState("");
@@ -570,7 +577,7 @@ function ChangePasswordSection() {
 
 function StoreProfileSection({ shopName }: { shopName: string }) {
   const { state } = useAuth();
-  const userId = state.status === "authenticated" ? state.session.user.id : null;
+  const userId = authUserId(state);
   const [appSettings, setSettings] = settings.useAll();
 
   const [open, setOpen] = useState(false);
@@ -606,6 +613,7 @@ function StoreProfileSection({ shopName }: { shopName: string }) {
 
   const onPickPortfolio = async (files: FileList | null) => {
     if (!userId || !files || files.length === 0) return;
+    if (!requireOnlineWrite()) return;
     setPortfolioUploading(true);
     try {
       const urls: string[] = [];
@@ -615,6 +623,7 @@ function StoreProfileSection({ shopName }: { shopName: string }) {
       }
       setPortfolio((prev) => [...prev, ...urls]);
     } catch (e) {
+      if (e instanceof OfflineWriteError) return;
       console.error("[settings] portfolio upload failed:", e);
       alert(storeErrorMessage(e));
     } finally {
@@ -645,11 +654,13 @@ function StoreProfileSection({ shopName }: { shopName: string }) {
 
   const onPickLogo = async (file: File) => {
     if (!userId) return;
+    if (!requireOnlineWrite()) return;
     setUploading(true);
     try {
       const url = await uploadStoreLogo(userId, file);
       setLogoUrl(url);
     } catch (e) {
+      if (e instanceof OfflineWriteError) return;
       console.error("[settings] logo upload failed:", e);
       alert(storeErrorMessage(e));
     } finally {
@@ -659,6 +670,7 @@ function StoreProfileSection({ shopName }: { shopName: string }) {
 
   const saveProfile = async () => {
     if (!userId) return;
+    if (!requireOnlineWrite()) return;
     const profile = {
       shopName: shopName.trim() || "فروشگاه من",
       address,
@@ -698,6 +710,7 @@ function StoreProfileSection({ shopName }: { shopName: string }) {
       setDone(true);
       setTimeout(() => setDone(false), 2500);
     } catch (e) {
+      if (e instanceof OfflineWriteError) return;
       console.error("[settings] publish store profile failed:", e);
       alert(storeErrorMessage(e));
     } finally {

@@ -3,12 +3,20 @@ import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { useAuth } from "@/lib/AuthContext";
 import { supabase, PLAN_LABEL, PLAN_DURATION_LABEL, type SubscriptionPlan } from "@/lib/supabase";
-import { submitRenewalRequest, getPublicSettings } from "@/lib/auth.functions";
-import { createReceiptUploadUrl, receiptNote } from "@/lib/receipts.functions";
+import { getPublicSettings } from "@/lib/auth.functions";
+import { placeOrder, lookupCheckout, checkPayment } from "@/lib/checkout.functions";
+import { createReceiptUploadUrl, receiptNote, uploadReceiptViaServer } from "@/lib/receipts.functions";
+import {
+  fileToBase64,
+  friendlySubmitError,
+  uploadReceiptResilient,
+  withNetworkRetry,
+} from "@/lib/resilient-request";
 import { effectivePrice, isDiscountActive, DEFAULT_PLANS, type PlansConfig } from "@/lib/plans";
 import { JalaliDateSelect, TimeSelect } from "@/components/JalaliPickers";
-import { toJalaliInputDate, toJalaliInputTime } from "@/lib/store";
-import { Receipt, Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
+import { toJalaliInputDate } from "@/lib/store";
+import { SubscriptionHeader } from "@/components/SubscriptionHeader";
+import { Loader2, Copy, Check, CreditCard, Upload, X, ArrowRight, RefreshCw } from "lucide-react";
 
 export const Route = createFileRoute("/renew")({
   head: () => ({ meta: [{ title: "تمدید اشتراک | KAMIX" }] }),
@@ -24,8 +32,23 @@ function formatToman(n: number) {
 function RenewPage() {
   const { state, signOut, refreshProfile } = useAuth();
   const navigate = useNavigate();
-  const submit = useServerFn(submitRenewalRequest);
+  const submit = useServerFn(placeOrder);
+  const [method,setMethod] = useState<"online"|"manual">("online");
+  const orderKey = useRef<{key:string;id:string}|null>(null);
+  const [orders,setOrders] = useState<Awaited<ReturnType<typeof lookupCheckout>>>([]);
+  const [ready,setReady] = useState(false);
+  const account = state.status === "authenticated" || state.status === "expired" ? state.profile?.id :
+    state.status === "pending" ? state.username : "";
+  useEffect(()=>{
+    let live=true;
+    orderKey.current=null;
+    setOrders([]);
+    if (account) void lookupCheckout().then(rows=>{if(live)setOrders(rows)}).catch(()=>{});
+    return ()=>{live=false};
+  },[account]);
   const signReceiptUpload = useServerFn(createReceiptUploadUrl);
+  const uploadViaServer = useServerFn(uploadReceiptViaServer);
+  const uploadedRef = useRef<{ file: File; path: string } | null>(null);
   const [plan, setPlan] = useState<SubscriptionPlan>("1month");
   const [paid, setPaid] = useState(false);
   const [card, setCard] = useState({ card_number: "", card_holder: "", bank_name: "" });
@@ -36,7 +59,7 @@ function RenewPage() {
   // جایگزین متنی رسید — برای کاربرانی که نمی‌توانند/نمی‌خواهند عکس آپلود کنند
   const [receiptRef, setReceiptRef] = useState("");
   const [receiptDate, setReceiptDate] = useState(() => toJalaliInputDate(Date.now()));
-  const [receiptTime, setReceiptTime] = useState(() => toJalaliInputTime(Date.now()));
+  const [receiptTime, setReceiptTime] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
@@ -51,15 +74,21 @@ function RenewPage() {
           bank_name: data.bank_name || "",
         });
         setPlansCfg(data.plans);
+        if(new URLSearchParams(location.search).get("payment")==="check") setError("تأیید پرداخت هنوز دریافت نشده است. ابتدا گزینهٔ پیگیری پرداخت را بزنید.");
+        const requested = new URLSearchParams(location.search).get("plan") as SubscriptionPlan;
+        setPlan(PAID.includes(requested) && data.plans[requested].enabled ? requested : PAID.find(p=>data.plans[p].enabled) || "1month");
+        setReady(true);
       })
       .catch(() => {
-        /* leave defaults */
+        setError("قیمت پلن‌ها دریافت نشد. صفحه را تازه کنید.");
       });
   }, []);
 
   if (state.status === "loading") {
     return <div className="flex min-h-screen items-center justify-center bg-background"><Loader2 className="h-6 w-6 animate-spin" /></div>;
   }
+  if (state.status === "offline-cached") return <p className="p-6 text-center">برای خرید یا تمدید، ابتدا به اینترنت وصل شوید.</p>;
+  if (state.status === "rejected") return <p className="p-6 text-center">برای بررسی وضعیت این حساب با پشتیبانی تماس بگیرید.</p>;
   if (state.status === "unauthenticated") {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-background p-6 text-center">
@@ -74,6 +103,7 @@ function RenewPage() {
   const endMs = profile?.end_date ? new Date(profile.end_date).getTime() : 0;
   const daysLeft = endMs ? Math.ceil((endMs - Date.now()) / 86_400_000) : 0;
   const isActive = state.status === "authenticated";
+  const displayedPrice = effectivePrice(plansCfg[plan]);
   const visiblePlans = PAID.filter((p) => plansCfg[p]?.enabled);
 
   const copyCard = async () => {
@@ -110,6 +140,24 @@ function RenewPage() {
   const handleSubmit = async () => {
     setError("");
     if (!visiblePlans.includes(plan)) { setError("لطفاً یکی از پلن‌های فعال را انتخاب کنید."); return; }
+    if (!ready || loading) return;
+    const price = displayedPrice;
+    const key = [account,plan,price].join("/");
+    if (orderKey.current?.key !== key) orderKey.current={key,id:crypto.randomUUID()};
+    const id = orderKey.current.id;
+    if (method === "online") {
+      setLoading(true);
+      try {
+        const {track} = await submit({data:{id,plan,price,method}});
+        if (!track) throw new Error("شناسه پرداخت دریافت نشد.");
+        location.assign("https://gateway.zibal.ir/start/"+track);
+      } catch(e) {setError(friendlySubmitError(e,"درگاه در دسترس نیست. می‌توانید کارت‌به‌کارت کنید."));setLoading(false);}
+      return;
+    }
+    if (!receiptFile && receiptRef.trim() && !receiptTime.trim()) {
+      setError("ساعت و دقیقه‌ی دقیق واریز را انتخاب کنید تا مدیر بتواند تراکنش را تطبیق دهد.");
+      return;
+    }
     const note = receiptNote(receiptRef, receiptDate, receiptTime);
     if (!receiptFile && !note) {
       setError("لطفاً عکس رسید پرداخت را آپلود کنید یا کد پیگیری، تاریخ و ساعت دقیق واریز را بنویسید.");
@@ -121,25 +169,50 @@ function RenewPage() {
     try {
       let path: string | null = null;
       if (receiptFile) {
+        // سرور فقط پسوندهای تصویری را می‌پذیرد (جلوگیری از میزبانی HTML روی
+        // دامنه‌ی استوریج). هر پسوند ناشناخته به jpg نگاشت می‌شود تا آپلود
+        // کاربران با فایل‌های غیرمعمول شکست نخورد.
+        const ALLOWED_EXT = ["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"];
         const rawExt = (receiptFile.name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const ext = (rawExt && rawExt.length <= 8 ? rawExt : "jpg");
-        const signed = await signReceiptUpload({
-          data: { username: String(username || "user"), ext, kind: "renew" },
-        });
-        const { error: upErr } = await supabase.storage
-          .from("receipts")
-          .uploadToSignedUrl(signed.path, signed.token, receiptFile, {
-            contentType: receiptFile.type || "application/octet-stream",
-            upsert: false,
+        const ext = ALLOWED_EXT.includes(rawExt) ? rawExt : "jpg";
+        const file = receiptFile;
+        const owner = String(username || "user");
+        if (uploadedRef.current?.file === file) {
+          path = uploadedRef.current.path;
+        } else {
+          path = await uploadReceiptResilient({
+            direct: async () => {
+              const signed = await withNetworkRetry(() =>
+                signReceiptUpload({ data: { username: owner, ext, kind: "renew" } }),
+              );
+              const { error: upErr } = await supabase.storage
+                .from("receipts")
+                .uploadToSignedUrl(signed.path, signed.token, file, {
+                  // نوع محتوا همیشه تصویری تثبیت می‌شود تا هیچ فایلی به‌عنوان HTML
+                  // از دامنه‌ی استوریج سرو نشود.
+                  contentType: file.type?.startsWith("image/") ? file.type : "image/jpeg",
+                  upsert: false,
+                });
+              if (upErr) throw new Error("خطا در آپلود رسید: " + upErr.message);
+              return signed.path;
+            },
+            // مسیر جایگزین: از طریق سرور خود سایت (وقتی دامنه‌ی استوریج در دسترس نیست)
+            viaServer: async () => {
+              const base64 = await fileToBase64(file);
+              const r = await uploadViaServer({ data: { username: owner, ext, kind: "renew", base64 } });
+              return r.path;
+            },
           });
-        if (upErr) throw new Error("خطا در آپلود رسید: " + upErr.message);
-        path = signed.path;
+          uploadedRef.current = { file, path };
+        }
       }
 
-      await submit({ data: { plan, receipt_url: path, receipt_note: note, payment_confirmed: paid } });
+      await withNetworkRetry(() =>
+        submit({ data: { id, plan, price, method, path, note } }),
+      );
       setDone(true);
-    } catch (e: any) {
-      setError(e?.message || "خطا در ارسال درخواست تمدید.");
+    } catch (e: unknown) {
+      setError(friendlySubmitError(e, "خطا در ارسال درخواست تمدید."));
     }
     setLoading(false);
   };
@@ -151,13 +224,13 @@ function RenewPage() {
           <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-green-500/10">
             <Check className="h-7 w-7 text-green-600" />
           </div>
-          <h1 className="text-lg font-bold">درخواست تمدید ثبت شد</h1>
+          <h1 className="text-lg font-bold">رسید شما برای بررسی ثبت شد</h1>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
             پس از تایید مدیر، اشتراک شما با همین حساب فعال خواهد شد. تمام اطلاعات (محصولات، مشتری‌ها، فاکتورها و تنظیمات) شما حفظ شده است.
           </p>
           <div className="mt-5 grid grid-cols-2 gap-2">
             <button
-              onClick={() => void refreshProfile()}
+              onClick={async () => {await refreshProfile(); await navigate({to:"/"});}}
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground"
             >
               <RefreshCw className="h-4 w-4" />
@@ -179,21 +252,10 @@ function RenewPage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-8">
-      <div className="mb-5 flex flex-col items-center gap-2">
-        <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-primary shadow-elegant">
-          <Receipt className="h-6 w-6 text-primary-foreground" />
-        </div>
-        <div className="text-center">
-          <div className="text-lg font-bold kamali-brand">تمدید طرح</div>
-          <div className="text-xs text-muted-foreground">حساب فعلی شما — <span dir="ltr">{username}</span></div>
-        </div>
-      </div>
-
-      <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-card">
-        <div className="rounded-xl border border-dashed border-primary/30 bg-primary/5 p-3 text-xs leading-6 text-muted-foreground">
-          ✅ نیازی به وارد کردن مجدد یوزرنیم یا رمز نیست. فقط پلن را انتخاب و رسید پرداخت را آپلود کنید — تمام داده‌های قبلی شما محفوظ است.
-        </div>
+    <main dir="rtl" className="subscription-page">
+      <div className="subscription-frame subscription-checkout">
+        <SubscriptionHeader title={state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"} account={username} />
+        <div className="subscription-panel space-y-5">
         {isActive && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-6 text-emerald-700 dark:text-emerald-400">
             {daysLeft > 0 ? (
@@ -208,8 +270,8 @@ function RenewPage() {
         )}
 
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-muted-foreground">انتخاب پلن جدید</label>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <h2 className="subscription-title mb-4">انتخاب اشتراک</h2>
+          <div className="grid grid-cols-2 gap-3">
             {visiblePlans.map((p) => {
               const cfg = plansCfg[p];
               const orig = cfg.price;
@@ -220,19 +282,20 @@ function RenewPage() {
                   key={p}
                   type="button"
                   onClick={() => setPlan(p)}
-                  className={`relative flex flex-col items-center gap-1 rounded-xl border p-2.5 text-xs ${
-                    plan === p ? "border-primary bg-primary/5" : "border-border bg-background hover:bg-accent"
-                  }`}
+                  aria-pressed={plan === p}
+                  className="subscription-plan"
                 >
-                  <span className="font-semibold">{PLAN_LABEL[p]}</span>
-                  <span className="text-[10px] opacity-80">{PLAN_DURATION_LABEL[p]}</span>
+                  <span className="subscription-plan-label">{PLAN_LABEL[p]}
+                    <span className="subscription-choice" aria-hidden="true">{plan === p && <Check size={12} />}</span>
+                  </span>
+                  <span className="text-xs text-muted-foreground">{PLAN_DURATION_LABEL[p]}</span>
                   {off ? (
                     <span className="flex flex-col items-center leading-tight">
                       <span className="text-[10px] text-muted-foreground line-through">{formatToman(orig)}</span>
-                      <span className="text-[10px] font-bold text-rose-600">{formatToman(final)}</span>
+                      <span className="text-sm font-bold text-primary">{formatToman(final)}</span>
                     </span>
                   ) : (
-                    <span className="text-[10px] font-medium text-primary">{formatToman(orig)}</span>
+                    <span className="text-sm font-bold text-primary">{formatToman(orig)}</span>
                   )}
                 </button>
               );
@@ -240,6 +303,25 @@ function RenewPage() {
           </div>
         </div>
 
+        {orders.filter(o=>!o.paid_at).map(o=> <div key={o.id} className="rounded-xl border p-3 text-sm">
+          {PLAN_LABEL[o.plan]} · {formatToman(o.amount_rial/10)} · {o.signup_requests?.status==="rejected" ? "رسید رد شده" : o.receipt_id ? "رسید در انتظار بررسی مدیر" : "پرداخت تکمیل نشده"}
+          {o.track_id && <button type="button" disabled={loading} className="block text-primary" onClick={async()=>{
+            setLoading(true);
+            try {
+              if(await checkPayment({data:{track:String(o.track_id)}})) location.assign("/?checkout=success");
+              else {orderKey.current={key:[account,o.plan,o.amount_rial/10].join("/"),id:o.id};setPlan(o.plan);setMethod("manual");setError("هنوز پرداخت تأیید نشده است. اگر وجه از حساب شما کسر شده، قبل از پرداخت مجدد آن را پیگیری کنید.");}
+            } catch {setError("پیگیری پرداخت ممکن نشد. دوباره تلاش کنید.");}
+            finally {setLoading(false);}
+          }}>پیگیری پرداخت</button>}
+        </div>)}
+        {ready && <p className="text-sm">پایان اشتراک پس از تأیید: {new Date(Math.max(Date.now(),endMs || 0)+plansCfg[plan].duration_minutes*60000).toLocaleDateString("fa-IR")}</p>}
+        <fieldset className="grid gap-2"><legend className="mb-2 font-semibold">روش پرداخت</legend>
+          {(["online","manual"] as const).map(m=><label key={m} className="flex cursor-pointer items-center gap-3 rounded-xl border p-3 has-checked:border-primary has-checked:bg-primary/5">
+            <input type="radio" name="payment" checked={method===m} onChange={()=>{setMethod(m);setError("");}}/>
+            <span>{m==="online"?"درگاه پرداخت مستقیم":"کارت‌به‌کارت و ارسال رسید"}
+              <small className="mt-1 block text-muted-foreground">{m==="online"?"فعال‌سازی خودکار پس از پرداخت":"فعال‌سازی پس از بررسی رسید توسط مدیر"}</small></span></label>)}
+        </fieldset>
+        {method === "manual" && <>
         <div className="rounded-2xl border border-dashed border-primary/40 bg-primary/5 p-4">
           <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-primary">
             <CreditCard className="h-4 w-4" />
@@ -330,7 +412,7 @@ function RenewPage() {
               </div>
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">ساعت و دقیقه واریز (الزامی)</label>
-                <TimeSelect value={receiptTime} onChange={setReceiptTime} />
+                <TimeSelect value={receiptTime} onChange={setReceiptTime} required />
               </div>
             </div>
           </div>
@@ -341,19 +423,21 @@ function RenewPage() {
           <span>پرداخت را انجام دادم ✅</span>
         </label>
 
+        </>}
         {error && <div className="rounded-xl bg-destructive/10 px-3 py-2.5 text-xs text-destructive">{error}</div>}
 
-        <button type="button" onClick={handleSubmit} disabled={loading}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60">
+        <button type="button" onClick={handleSubmit} disabled={loading || !ready || !visiblePlans.includes(plan)}
+          className="subscription-action">
           {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-          ثبت درخواست تمدید
+          {method === "online" ? "پرداخت آنلاین " + formatToman(displayedPrice) : "ثبت رسید برای بررسی"}
           <ArrowRight className="h-4 w-4 rotate-180" />
         </button>
 
         <button type="button" onClick={signOut} className="w-full text-center text-xs text-muted-foreground hover:underline">
           خروج از حساب
         </button>
+        </div>
       </div>
-    </div>
+    </main>
   );
 }

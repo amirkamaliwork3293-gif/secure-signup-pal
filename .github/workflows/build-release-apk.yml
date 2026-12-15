@@ -60,12 +60,16 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Google removed the legacy `tools` package; the action default still
+          # asks for it and fails with "Failed to find package 'tools'".
+          packages: platform-tools
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
       - name: Install Capacitor + native plugins
-        run: npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem @capacitor/share @bcyesil/capacitor-plugin-printer
+        run: npm install --legacy-peer-deps @capacitor/core@7.6.11 @capacitor/cli@7.6.11 @capacitor/android@7.6.11 @capacitor/filesystem@7.1.9 @capacitor/share@7.0.4 @bcyesil/capacitor-plugin-printer@0.0.6
 
       - name: Create fallback web folder
         run: |
@@ -85,6 +89,7 @@ jobs:
             </body>
           </html>
           HTMLEOF
+          sed "s#__APP_URL__#${APP_URL}#g" scripts/apk-offline-bootstrap.html > dist/offline.html
 
       - name: Create capacitor.config.ts
         run: |
@@ -96,6 +101,7 @@ jobs:
             webDir: 'dist',
             server: {
               url: process.env.APP_URL || 'https://secure-signup-pal.lovable.app',
+              errorPath: 'offline.html',
               cleartext: false,
             },
             android: {
@@ -157,6 +163,9 @@ jobs:
                   content = content.replace('<application', perm + '\n    <application', 1)
           with open(path, 'w') as f: f.write(content)
           PYEOF
+
+      - name: Patch Android reminder notifications (AlarmManager)
+        run: python3 scripts/apk-native/patch-reminder-notifications.py android
 
       - name: Prepare keystore (use secret if present, otherwise auto-generate)
         id: keystore

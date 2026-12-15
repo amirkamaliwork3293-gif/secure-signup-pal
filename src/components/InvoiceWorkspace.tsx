@@ -13,27 +13,37 @@ import {
   customerFullName,
   customerBalance,
   cryptoId,
-  addProductToInvoice,
   addCustomInvoiceLine,
   isWeightUnit,
   applyProductDiscount,
   PAYMENT_LABEL,
   reminders,
   chequeDueTimestamp,
+  tryAddProductToInvoice,
+  evaluateInvoiceStockAdd,
+  evaluateInvoiceStockSet,
+  invoiceProductQty,
+  isManualInvoiceItem,
+  customerAmbiguity,
+  productStockHint,
+  accounts,
+  invoiceReceivedNow,
   type Customer,
   type CustomerInfo,
   type PaymentMethod,
   type InvoiceCheque,
   type Invoice,
+  type StockAddResult,
 } from "@/lib/store";
 import {
   lineTotal,
   invoiceTotals,
   withSyncedChequeFields,
   invoiceCheques,
+  invoiceCustomerDebt,
 } from "@/lib/invoice-math";
 import { checkoutFields, normalizeTemplate, type InvoiceTemplate } from "@/lib/invoice-template";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
 import {
   Minus,
   Plus,
@@ -51,11 +61,26 @@ import {
   Package,
   UserCheck,
   NotebookPen,
+  Check,
+  AlertCircle,
+  Landmark,
 } from "lucide-react";
 import { InvoiceActions } from "@/components/InvoiceActions";
+import { MoneyInput } from "@/components/MoneyInput";
 import { InvoiceSavedDialog } from "@/components/InvoiceSavedDialog";
 import { GettingStartedChecklist } from "@/components/GettingStartedChecklist";
 import { ChequeEditor, emptyCheque } from "@/components/ChequeEditor";
+import { useSubscriptionAccess } from "@/components/SubscriptionAccess";
+import { requireOnlineWrite } from "@/lib/online-status";
+import { StockNoticeBanner } from "@/components/StockGuardUi";
+import { InvoicePartyFieldsEditor } from "@/components/PartyFieldsEditor";
+import { CustomerChoiceDialog } from "@/components/CustomerChoiceDialog";
+import {
+  cleanInvoiceFields,
+  pinnedInvoiceFields,
+  prefillTemplateFields,
+  type InvoicePartyField,
+} from "@/lib/customer-fields";
 
 /** صفحه فاکتور — جدا از مسیر `/` تا بازدیدکننده‌های لندینگ کد اپ را دانلود نکنند. */
 function scheduleChequeReminders(
@@ -86,11 +111,17 @@ function scheduleChequeReminders(
 }
 
 export function InvoiceWorkspace() {
+  const { requireActive } = useSubscriptionAccess();
   const [inv, setInv] = invoice.useCurrent();
   const [board, tabs] = invoice.useTabs();
   const [appSettings] = settings.useAll();
   const [showCustomer, setShowCustomer] = useState(
-    () => !!(inv.customer?.firstName?.trim() || inv.customer?.lastName?.trim() || inv.customer?.phone?.trim()),
+    () =>
+      !!(
+        inv.customer?.firstName?.trim() ||
+        inv.customer?.lastName?.trim() ||
+        inv.customer?.phone?.trim()
+      ),
   );
   const [showFields, setShowFields] = useState(false);
   const [customFields, setCustomFields] = useState<Record<string, string>>({});
@@ -120,6 +151,30 @@ export function InvoiceWorkspace() {
   const searchRef = useRef<HTMLInputElement>(null);
   const [editingPrice, setEditingPrice] = useState<string | null>(null);
   const [doneInv, setDoneInv] = useState<Invoice | null>(null);
+  // اطلاعات تکمیلی مشتری روی همین فاکتور (از فیلدهای سنجاق‌شده پر می‌شود)
+  const [partyFields, setPartyFields] = useState<InvoicePartyField[]>(inv.customerFields ?? []);
+  const [saveFieldsToProfile, setSaveFieldsToProfile] = useState(false);
+  const [accountsList] = accounts.useAll();
+  // حساب انتخاب‌شده فقط اگر هنوز وجود داشته باشد (حساب حذف‌شده انتخاب نمی‌ماند)
+  const [depositAccountIdRaw, setDepositAccountId] = useState<string>(inv.accountId ?? "");
+  const depositAccountId = accountsList.some((a) => a.id === depositAccountIdRaw)
+    ? depositAccountIdRaw
+    : "";
+  // روی تب فاکتور هم نوشته می‌شود تا با جابه‌جایی بین تب‌ها گم نشود
+  const pickDepositAccount = (id: string) => {
+    setDepositAccountId(id);
+    setInv((prev) => ({ ...prev, accountId: id || undefined }));
+  };
+  const [ambiguous, setAmbiguous] = useState<Customer[] | null>(null);
+  // انتخاب از بین چند مشتری هم‌نام: برای ثبت فاکتور یا برای «ذخیره اطلاعات مشتری»
+  const [ambiguousFor, setAmbiguousFor] = useState<"checkout" | "save">("checkout");
+  const [customerSaveState, setCustomerSaveState] = useState<"idle" | "saved" | "error">("idle");
+  useEffect(() => {
+    if (customerSaveState === "idle") return;
+    const t = setTimeout(() => setCustomerSaveState("idle"), 2400);
+    return () => clearTimeout(t);
+  }, [customerSaveState]);
+  const [stockNotice, setStockNotice] = useState<StockAddResult | null>(null);
 
   // ── منبع واحد اعداد این صفحه ───────────────────────────────────────────────
   // مبالغ نقد/چک تا لحظه‌ی «ثبت فاکتور» فقط در state محلی بودند؛ به همین دلیل
@@ -150,6 +205,7 @@ export function InvoiceWorkspace() {
     customer,
     paymentMethod,
     customFields: Object.keys(customFields).length ? customFields : undefined,
+    customerFields: cleanInvoiceFields(partyFields),
     paidAmount: deferred ? paidNow : undefined,
     ...(paymentMethod === "check"
       ? withSyncedChequeFields({
@@ -170,6 +226,8 @@ export function InvoiceWorkspace() {
     notes: notes.trim() ? notes.trim() : undefined,
   };
   const totals = invoiceTotals(draftInvoice);
+  // واریز به حساب/کارت: فقط مبلغی که همین حالا دریافت شده (نه بخش نسیه یا چک)
+  const receivedNow = invoiceReceivedNow(draftInvoice);
 
   // Sync local customer form whenever the active tab changes
   useEffect(() => {
@@ -192,8 +250,15 @@ export function InvoiceWorkspace() {
       setCheques([]);
     }
     setNotes(inv.notes ?? "");
+    setDepositAccountId(inv.accountId ?? "");
+    setPartyFields(inv.customerFields ?? []);
+    setSaveFieldsToProfile(false);
     setShowCustomer(
-      !!(inv.customer?.firstName?.trim() || inv.customer?.lastName?.trim() || inv.customer?.phone?.trim()),
+      !!(
+        inv.customer?.firstName?.trim() ||
+        inv.customer?.lastName?.trim() ||
+        inv.customer?.phone?.trim()
+      ),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inv.id]);
@@ -213,6 +278,16 @@ export function InvoiceWorkspace() {
 
   const update = (productId: string, delta: number) => {
     setInv((prev) => {
+      const item = prev.items.find((i) => i.productId === productId);
+      if (!item) return prev;
+      if (delta > 0 && !isManualInvoiceItem(item)) {
+        const p = allProducts.find((x) => x.id === productId);
+        if (p) {
+          const result = evaluateInvoiceStockAdd(p, prev, delta);
+          if (result.message) queueMicrotask(() => setStockNotice(result));
+          if (!result.ok) return prev;
+        }
+      }
       const items = prev.items
         .map((i) => (i.productId === productId ? { ...i, quantity: i.quantity + delta } : i))
         .filter((i) => i.quantity > 0);
@@ -241,6 +316,16 @@ export function InvoiceWorkspace() {
   // تنظیم مستقیم مقدار (برای محصولات وزنی — کیلوگرم/گرم)
   const setQuantity = (productId: string, quantity: number) => {
     setInv((prev) => {
+      const item = prev.items.find((i) => i.productId === productId);
+      if (item && !isManualInvoiceItem(item) && quantity > item.quantity) {
+        const p = allProducts.find((x) => x.id === productId);
+        if (p) {
+          const others = invoiceProductQty(prev, productId) - item.quantity;
+          const result = evaluateInvoiceStockSet(p, others + quantity);
+          if (result.message) queueMicrotask(() => setStockNotice(result));
+          if (!result.ok) return prev;
+        }
+      }
       const items = prev.items
         .map((i) => (i.productId === productId ? { ...i, quantity } : i))
         .filter((i) => i.quantity > 0);
@@ -248,8 +333,16 @@ export function InvoiceWorkspace() {
     });
   };
 
-  const checkout = () => {
+  const customerState = customer;
+  /**
+   * picked: وقتی اطلاعات تایپ‌شده با چند مشتری ذخیره‌شده می‌خواند، کاربر یکی را
+   * انتخاب می‌کند (یا «مشتری جدید») و ثبت با همان ادامه پیدا می‌کند — بدون حدس.
+   */
+  const checkout = (picked?: Customer | "new") => {
+    if (!requireActive()) return;
+    if (!requireOnlineWrite()) return;
     if (inv.items.length === 0) return;
+    let customer: CustomerInfo = customerState;
     const hasCustomer = !!(
       customer.firstName?.trim() ||
       customer.lastName?.trim() ||
@@ -262,10 +355,46 @@ export function InvoiceWorkspace() {
       );
       return;
     }
+    // شناسهٔ مشتری پیش از ثبت قطعی می‌شود تا فاکتور از همان لحظه به پروندهٔ درست وصل باشد
+    let resolved: Customer | undefined;
+    if (hasCustomer && !customer.customerId) {
+      if (picked && picked !== "new") {
+        customer = {
+          firstName: picked.firstName,
+          lastName: picked.lastName,
+          phone: customer.phone?.trim() || picked.phone,
+          customerId: picked.id,
+        };
+        resolved = picked;
+      } else if (picked === "new") {
+        const created = customers.add({
+          firstName: customer.firstName?.trim() || customer.phone?.trim() || "مشتری",
+          lastName: customer.lastName?.trim() || undefined,
+          phone: customer.phone?.trim() || undefined,
+        });
+        customer = { ...customer, customerId: created.id };
+      } else {
+        const candidates = customerAmbiguity(customer);
+        if (candidates.length > 0) {
+          setAmbiguous(candidates);
+          setAmbiguousFor("checkout");
+          return;
+        }
+        const found = customers.findOrCreate(customer);
+        if (found) customer = { ...customer, customerId: found.id };
+        resolved = found ?? undefined;
+      }
+      setCustomer(customer);
+    }
+    // مشتری تازه‌شناخته‌شده: اگر کاربر چیزی ننوشته، فیلدهای سنجاق‌شدهٔ همان پرونده می‌آیند
+    const partyFieldList = cleanInvoiceFields(
+      partyFields.length || !resolved ? partyFields : pinnedInvoiceFields(resolved),
+    );
     // مبلغ نقد پرداخت‌شده و مبلغ چک نمی‌توانند از «جمع کل پس از تخفیف» بیشتر باشند
     const paid = paidNow;
     const chk = checkNow;
-    const customerLabel = customerName || "مشتری";
+    const customerLabel =
+      [customer.firstName, customer.lastName].filter(Boolean).join(" ").trim() || "مشتری";
     let chequeList: InvoiceCheque[] = cheques.map((c) => ({
       ...c,
       drawerName: c.drawerName?.trim() || customerLabel,
@@ -291,35 +420,60 @@ export function InvoiceWorkspace() {
       customer,
       paymentMethod,
       customFields: Object.keys(customFields).length ? customFields : undefined,
+      customerFields: partyFieldList,
       shopName: appSettings.shopName,
       shopAddress: appSettings.storeAddress || undefined,
       shopPhone: (appSettings.storePhones && appSettings.storePhones[0]) || undefined,
       shopLogoUrl: appSettings.logoUrl || undefined,
       paidAmount: paymentMethod === "credit" || paymentMethod === "check" ? paid : undefined,
       notes: notes.trim() ? notes.trim() : undefined,
+      accountId: depositAccountId || undefined,
       ...chequePayload,
     };
+    // همین فاکتور قبلاً ثبت شده (دو بار زدن «ثبت» یا ثبت روی دستگاه دیگر):
+    // بدهی و یادآوری چک دوباره ساخته نمی‌شود.
+    const wasRegistered = invoice.getHistory().some((h) => h.id === finalInv.id);
     const saved = invoice.archive(finalInv);
-    // ثبت بدهی: نسیه = باقیمانده پس از پرداخت نقدی؛ چک = مبلغ چک
-    if (paymentMethod === "credit") {
-      const debt = Math.max(0, baseTotal - paid);
+    if (!invoice.getHistory().some((h) => h.id === saved.id)) return;
+    // ثبت بدهی: نسیه = باقیمانده پس از پرداخت نقدی؛ چک = مبلغ چک + هر مانده‌ی
+    // نسیه‌ای که نه نقد داده شده نه چک (قبلاً این مانده در حساب مشتری ثبت نمی‌شد)
+    const debt = invoiceCustomerDebt(saved);
+    let linked = null as ReturnType<typeof customers.findOrCreate>;
+    if (wasRegistered) {
+      // ثبت تکراری — بدهی، مشتری و یادآوری چک همان ثبت اول است
+    } else if (paymentMethod === "credit") {
       if (debt > 0)
-        customers.recordInvoiceDebt(customer, saved, { amount: debt, note: "فاکتور نسیه" });
-      else if (hasCustomer) customers.findOrCreate(customer);
+        linked = customers.recordInvoiceDebt(customer, saved, {
+          amount: debt,
+          note: "فاکتور نسیه",
+        });
+      else if (hasCustomer) linked = customers.findOrCreate(customer);
     } else if (paymentMethod === "check") {
-      if (chk > 0)
-        customers.recordInvoiceDebt(customer, saved, { amount: chk, note: "چک دریافتی" });
-      else if (hasCustomer) customers.findOrCreate(customer);
+      if (debt > 0)
+        linked = customers.recordInvoiceDebt(customer, saved, { amount: debt, note: "چک دریافتی" });
+      else if (hasCustomer) linked = customers.findOrCreate(customer);
       scheduleChequeReminders(saved, customerLabel);
     } else if (hasCustomer) {
       // نقد/کارت با مشتری مشخص: هیچ بدهی‌ای ثبت نمی‌شود، اما مشتری در «مشتریان» ذخیره/به‌روز می‌شود
-      customers.findOrCreate(customer);
+      linked = customers.findOrCreate(customer);
+    }
+    if (linked && saved.customer && saved.customer.customerId !== linked.id) {
+      invoice.updateHistory({
+        ...saved,
+        customer: { ...saved.customer, customerId: linked.id },
+      });
+    }
+    if (saveFieldsToProfile && partyFieldList && (linked?.id || customer.customerId)) {
+      customers.upsertFields((linked?.id || customer.customerId)!, partyFieldList);
     }
     setCustomer({});
+    setPartyFields([]);
+    setSaveFieldsToProfile(false);
     setPaymentMethod("cash");
     setPaidAmount(0);
     setCheques([]);
     setNotes("");
+    setDepositAccountId("");
     setCustomerQ("");
     setShowCustomer(false);
     setCustomFields({});
@@ -327,22 +481,91 @@ export function InvoiceWorkspace() {
     setDoneInv(saved);
   };
 
-  const saveCustomer = () => {
-    setInv((prev) => ({ ...prev, customer }));
+  /**
+   * «ذخیره اطلاعات مشتری»: اطلاعات روی همین فاکتور می‌نشیند و مشتری در «مشتریان»
+   * ثبت می‌شود — با همان منطق تطبیق ثبت فاکتور (شناسه → تلفن → نام)، پس مشتری
+   * تکراری ساخته نمی‌شود و اگر چند مشتری بخوانند، از کاربر پرسیده می‌شود.
+   * اطلاعات مشتری موجود بازنویسی نمی‌شود (فقط تلفنِ خالی تکمیل می‌شود).
+   */
+  const saveCustomer = (picked?: Customer | "new") => {
+    if (!requireActive()) return;
+    if (!requireOnlineWrite()) return;
+    let next: CustomerInfo = customer;
+    try {
+      const hasInfo = !!(next.firstName?.trim() || next.lastName?.trim() || next.phone?.trim());
+      if (hasInfo && !next.customerId) {
+        if (picked && picked !== "new") {
+          next = {
+            firstName: picked.firstName,
+            lastName: picked.lastName,
+            phone: next.phone?.trim() || picked.phone,
+            customerId: picked.id,
+          };
+        } else if (picked === "new") {
+          const created = customers.add({
+            firstName: next.firstName?.trim() || next.phone?.trim() || "مشتری",
+            lastName: next.lastName?.trim() || undefined,
+            phone: next.phone?.trim() || undefined,
+          });
+          next = { ...next, customerId: created.id };
+        } else {
+          const candidates = customerAmbiguity(next);
+          if (candidates.length > 0) {
+            setAmbiguous(candidates);
+            setAmbiguousFor("save");
+            return;
+          }
+          const found = customers.findOrCreate(next);
+          if (found) next = { ...next, customerId: found.id };
+        }
+      }
+      // ذخیره واقعاً انجام شده؟ (مثلاً نوشتن در حالت فقط‌خواندنی رد می‌شود)
+      if (next.customerId && !customers.getAll().some((c) => c.id === next.customerId)) {
+        throw new Error("customer not saved");
+      }
+      setCustomer(next);
+      setInv((prev) => ({
+        ...prev,
+        customer: next,
+        customerFields: cleanInvoiceFields(partyFields),
+      }));
+      setCustomerSaveState(hasInfo ? "saved" : "idle");
+    } catch (err) {
+      console.error("[invoice] saving customer failed", err);
+      setCustomerSaveState("error");
+    }
   };
 
   const addFromSearch = (productId: string) => {
+    if (!requireActive()) return;
+    if (!requireOnlineWrite()) return;
     const p = allProducts.find((x) => x.id === productId);
     if (!p) return;
-    setInv((prev) => addProductToInvoice(prev, p));
+    const { invoice: next, result } = tryAddProductToInvoice(inv, p);
+    if (result.message) setStockNotice(result);
+    if (!result.ok) return;
+    setInv(next);
     setSearchQ("");
   };
 
   // انتخاب یکی از مشتریان ذخیره‌شده برای این فاکتور
   const selectCustomer = (c: Customer) => {
-    setCustomer({ firstName: c.firstName, lastName: c.lastName, phone: c.phone });
+    setCustomer({
+      firstName: c.firstName,
+      lastName: c.lastName,
+      phone: c.phone,
+      customerId: c.id,
+    });
+    // فیلدهای سنجاق‌شده خودکار روی فاکتور؛ خانه‌های هم‌نام طراح فاکتور هم پر می‌شوند
+    const pinned = pinnedInvoiceFields(c);
+    setPartyFields(pinned);
+    setSaveFieldsToProfile(false);
+    setCustomFields((cur) => prefillTemplateFields(askFields, pinned, cur));
     setCustomerQ("");
   };
+  const linkedCustomer = customer.customerId
+    ? allCustomers.find((c) => c.id === customer.customerId)
+    : undefined;
 
   const customerMatches =
     customerQ.trim().length > 0
@@ -354,6 +577,8 @@ export function InvoiceWorkspace() {
 
   // افزودن کالای دستی به فاکتور — کالایی که در انبار/دسته‌بندی محصولات نیست
   const addManualItem = () => {
+    if (!requireActive()) return;
+    if (!requireOnlineWrite()) return;
     const price = parseNumberInput(manualPrice);
     const qty = parseNumberInput(manualQty) || 1;
     if (!manualName.trim() || price <= 0 || qty <= 0) {
@@ -374,13 +599,12 @@ export function InvoiceWorkspace() {
     setShowManualItem(false);
   };
 
-  const filtered = searchQ.trim()
-    ? filterAndRankSearch(allProducts, searchQ, (p) => [p.name, p.code])
-    : [];
+  const filtered = useMemo(() => searchProducts(allProducts, searchQ), [allProducts, searchQ]);
 
   return (
     <Layout>
       <GettingStartedChecklist />
+      <StockNoticeBanner notice={stockNotice} onClose={() => setStockNotice(null)} />
 
       {/* Invoice tabs */}
       <div className="mb-3 flex items-center gap-1.5 overflow-x-auto rounded-2xl border border-border bg-card p-1.5 shadow-card">
@@ -466,6 +690,9 @@ export function InvoiceWorkspace() {
           <Link
             to="/scan"
             data-tour="invoice-scan"
+            onClick={(e) => {
+              if (!requireActive()) e.preventDefault();
+            }}
             className="flex items-center justify-center gap-2 rounded-xl bg-background/15 px-3 py-2.5 text-sm font-medium backdrop-blur transition hover:bg-background/25"
           >
             <ScanLine className="h-4 w-4" />
@@ -474,6 +701,9 @@ export function InvoiceWorkspace() {
           <Link
             to="/voice"
             data-tour="invoice-voice"
+            onClick={(e) => {
+              if (!requireActive()) e.preventDefault();
+            }}
             className="flex items-center justify-center gap-2 rounded-xl bg-background/15 px-3 py-2.5 text-sm font-medium backdrop-blur transition hover:bg-background/25"
           >
             <Mic className="h-4 w-4" />
@@ -527,18 +757,39 @@ export function InvoiceWorkspace() {
             )}
             {filtered.length > 0 && (
               <div className="absolute inset-x-0 top-full z-50 mt-1 max-h-52 overflow-y-auto rounded-xl border border-border bg-card shadow-lg">
-                {filtered.map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => addFromSearch(p.id)}
-                    className="flex w-full items-center justify-between px-3 py-2.5 text-sm hover:bg-accent border-b border-border last:border-0"
-                  >
-                    <span className="font-medium text-foreground">{p.name}</span>
-                    <span className="text-xs text-primary font-semibold">
-                      {formatToman(p.price)}
-                    </span>
-                  </button>
-                ))}
+                {filtered.map((p) => {
+                  const hint = productStockHint(p);
+                  const addResult = evaluateInvoiceStockAdd(p, inv, 1);
+                  const cannotAdd = !addResult.ok;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => addFromSearch(p.id)}
+                      disabled={cannotAdd}
+                      className="flex w-full items-center justify-between px-3 py-2.5 text-sm hover:bg-accent border-b border-border last:border-0 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="min-w-0 flex-1 text-right">
+                        <span className="block truncate font-medium text-foreground">{p.name}</span>
+                        <small className="block text-muted-foreground">{[p.category, p.code].filter(Boolean).join(" · ")}</small>
+                        {(cannotAdd || hint.tone) && (
+                          <span
+                            className={`block text-[11px] ${
+                              cannotAdd || hint.tone === "out"
+                                ? "text-destructive"
+                                : "text-amber-600"
+                            }`}
+                          >
+                            {cannotAdd ? addResult.message : hint.label}
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-xs text-primary font-semibold">
+                        {formatToman(p.price)}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
             {searchQ.trim() && filtered.length === 0 && (
@@ -647,7 +898,7 @@ export function InvoiceWorkspace() {
           )}
 
           <button
-            onClick={checkout}
+            onClick={() => checkout()}
             disabled={inv.items.length === 0}
             className="flex w-full shrink-0 items-center justify-center gap-1 rounded-xl bg-background px-3 py-2 text-xs font-semibold text-primary shadow-sm transition disabled:opacity-50 sm:w-auto"
           >
@@ -735,30 +986,69 @@ export function InvoiceWorkspace() {
           <div className="grid grid-cols-2 gap-2 mb-2">
             <input
               value={customer.firstName ?? ""}
-              onChange={(e) => setCustomer((c) => ({ ...c, firstName: e.target.value }))}
+              onChange={(e) =>
+                setCustomer((c) => ({ ...c, firstName: e.target.value, customerId: undefined }))
+              }
               placeholder="نام"
               className="rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
             />
             <input
               value={customer.lastName ?? ""}
-              onChange={(e) => setCustomer((c) => ({ ...c, lastName: e.target.value }))}
+              onChange={(e) =>
+                setCustomer((c) => ({ ...c, lastName: e.target.value, customerId: undefined }))
+              }
               placeholder="نام خانوادگی"
               className="rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
             />
           </div>
           <input
             value={customer.phone ?? ""}
-            onChange={(e) => setCustomer((c) => ({ ...c, phone: e.target.value }))}
+            onChange={(e) =>
+              setCustomer((c) => ({ ...c, phone: e.target.value, customerId: undefined }))
+            }
             placeholder="شماره تلفن"
             inputMode="tel"
             dir="ltr"
             className="w-full rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
           />
+          {linkedCustomer && (
+            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-success">
+              <UserCheck className="h-3.5 w-3.5" />
+              فاکتور به پروندهٔ «{customerFullName(linkedCustomer)}» وصل است
+            </div>
+          )}
+          <InvoicePartyFieldsEditor
+            customer={linkedCustomer}
+            value={partyFields}
+            onChange={setPartyFields}
+            saveToProfile={saveFieldsToProfile}
+            onSaveToProfileChange={setSaveFieldsToProfile}
+          />
           <button
-            onClick={saveCustomer}
-            className="mt-2 w-full rounded-xl bg-primary/10 py-2 text-xs font-medium text-primary"
+            type="button"
+            onClick={() => saveCustomer()}
+            aria-live="polite"
+            className={`mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-medium transition-colors duration-300 ${
+              customerSaveState === "saved"
+                ? "bg-success text-success-foreground"
+                : customerSaveState === "error"
+                  ? "bg-destructive text-destructive-foreground"
+                  : "bg-primary/10 text-primary"
+            }`}
           >
-            ذخیره اطلاعات مشتری
+            {customerSaveState === "saved" ? (
+              <>
+                <Check className="h-4 w-4 animate-in zoom-in-50 duration-300" />
+                ذخیره شد
+              </>
+            ) : customerSaveState === "error" ? (
+              <>
+                <AlertCircle className="h-4 w-4" />
+                ذخیره نشد — دوباره تلاش کنید
+              </>
+            ) : (
+              "ذخیره اطلاعات مشتری"
+            )}
           </button>
         </div>
       )}
@@ -995,13 +1285,10 @@ export function InvoiceWorkspace() {
             <label className="block text-[11px] font-medium text-muted-foreground">
               مبلغ پرداخت‌شده نقد (اختیاری) — بقیه نسیه ثبت می‌شود
             </label>
-            <input
-              value={paidAmount ? formatNumber(paidAmount) : ""}
-              onChange={(e) => setPaidAmount(parseNumberInput(e.target.value))}
-              placeholder="۰"
-              inputMode="numeric"
-              dir="ltr"
-              className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+            <MoneyInput
+              value={paidAmount}
+              onChange={setPaidAmount}
+              ariaLabel="مبلغ پرداخت‌شده نقد"
             />
             <div className="flex justify-between text-[11px] text-muted-foreground">
               <span>
@@ -1022,14 +1309,7 @@ export function InvoiceWorkspace() {
               <label className="block text-[11px] font-medium text-muted-foreground">
                 مبلغ نقدی (اختیاری)
               </label>
-              <input
-                value={paidAmount ? formatNumber(paidAmount) : ""}
-                onChange={(e) => setPaidAmount(parseNumberInput(e.target.value))}
-                placeholder="۰"
-                inputMode="numeric"
-                dir="ltr"
-                className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-              />
+              <MoneyInput value={paidAmount} onChange={setPaidAmount} ariaLabel="مبلغ نقدی" />
             </div>
             <ChequeEditor
               cheques={cheques}
@@ -1047,6 +1327,50 @@ export function InvoiceWorkspace() {
                 </>
               )}
             </div>
+          </div>
+        )}
+
+        {/* واریز به حساب/کارت (اختیاری) — فقط اگر کاربر حساب/کارتی تعریف کرده باشد */}
+        {accountsList.length > 0 && inv.items.length > 0 && (
+          <div className="mt-3 rounded-xl border border-dashed border-border bg-background/50 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <Landmark className="h-3.5 w-3.5" />
+              واریز به کارت (اختیاری)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => pickDepositAccount("")}
+                className={`rounded-full px-3 py-1.5 text-[11px] transition ${
+                  depositAccountId === ""
+                    ? "bg-primary text-primary-foreground"
+                    : "border border-border bg-background text-muted-foreground hover:bg-accent"
+                }`}
+              >
+                بدون واریز
+              </button>
+              {accountsList.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => pickDepositAccount(a.id)}
+                  className={`rounded-full px-3 py-1.5 text-[11px] transition ${
+                    depositAccountId === a.id
+                      ? "bg-primary text-primary-foreground"
+                      : "border border-border bg-background text-muted-foreground hover:bg-accent"
+                  }`}
+                >
+                  {a.name}
+                </button>
+              ))}
+            </div>
+            {depositAccountId && (
+              <div className="mt-1.5 text-[10px] leading-5 text-muted-foreground">
+                {receivedNow > 0
+                  ? `${formatToman(receivedNow)} (فقط مبلغ پرداخت‌شده) به موجودی این حساب اضافه می‌شود.`
+                  : "این فاکتور مبلغ پرداخت‌شده‌ای ندارد؛ چیزی به حساب واریز نمی‌شود."}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1084,6 +1408,9 @@ export function InvoiceWorkspace() {
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             <Link
               to="/scan"
+              onClick={(e) => {
+                if (!requireActive()) e.preventDefault();
+              }}
               className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
             >
               <ScanLine className="h-4 w-4" />
@@ -1320,6 +1647,18 @@ export function InvoiceWorkspace() {
       )}
 
       {doneInv && <InvoiceSavedDialog inv={doneInv} onClose={() => setDoneInv(null)} />}
+      {ambiguous && (
+        <CustomerChoiceDialog
+          candidates={ambiguous}
+          typedName={customerName}
+          onCancel={() => setAmbiguous(null)}
+          onPick={(c) => {
+            setAmbiguous(null);
+            if (ambiguousFor === "save") saveCustomer(c);
+            else checkout(c);
+          }}
+        />
+      )}
     </Layout>
   );
 }

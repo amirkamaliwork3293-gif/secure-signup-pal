@@ -4,8 +4,10 @@
  * (alias @ از tsconfig خوانده می‌شود اگر tsx آن را بفهمد؛ در غیر این صورت vite-node)
  */
 
-import { parseAssistantCommand, type AssistantContext } from "../src/lib/voice/assistant-nlu";
+import assert from "node:assert/strict";
+import { splitAssistantCommands, parseAssistantCommand, type AssistantContext } from "../src/lib/voice/assistant-nlu";
 import type { Customer, Expense, Invoice, Product } from "../src/lib/store";
+import { toJalali } from "../src/lib/store";
 
 const now = Date.parse("2026-08-21T12:00:00+03:30");
 
@@ -113,6 +115,12 @@ const cases: { input: string; expect: Expect }[] = [
   },
   { input: "فاکتور آقای کمالی را باز کن", expect: { kind: "open_invoice" } },
   { input: "یادآوری پرداخت بدهی ساعت ۱۳:۳۰ تاریخ ۴/۴/۱۴۰۵", expect: { kind: "reminder" } },
+  { input: "برنامه امروز را نشان بده", expect: { kind: "open_reminders" } },
+  { input: "یادآوری های امروز را نشان بده", expect: { kind: "open_reminders" } },
+  { input: "یادآوری های امروز", expect: { kind: "open_reminders" } },
+  { input: "یادآوری های ۲۰ شهریور", expect: { kind: "open_reminders" } },
+  { input: "برنامه ۲۰ شهریور", expect: { kind: "open_reminders" } },
+  { input: "برنامه های ۲۰ شهریور را نشان بده", expect: { kind: "open_reminders" } },
   { input: "امروز صد میلیون فروش داشتم", expect: { kind: "manual_ledger" } },
   { input: "پنجاه میلیون سود کردم", expect: { kind: "manual_ledger" } },
   { input: "امروز ۱۰۰ میلیون فروش داشتم", expect: { kind: "manual_ledger" } },
@@ -294,4 +302,91 @@ if (lastNameOnly.kind !== "customer_debt" || lastNameOnly.clearWinner) {
   process.exit(1);
 }
 
+function assertReminderClock(input: string, expect: { jd?: number; jm?: number; h: number; min: number }) {
+  const intent = parseAssistantCommand(input, ctx);
+  if (intent.kind !== "reminder") {
+    console.error(`expected reminder for «${input}»`, intent);
+    process.exit(1);
+  }
+  if (intent.timeDefaulted) {
+    console.error(`time should be spoken in «${input}»`, intent);
+    process.exit(1);
+  }
+  const j = toJalali(intent.dueAt);
+  if (!j) {
+    console.error(`no jalali for «${input}»`, intent.dueAt);
+    process.exit(1);
+  }
+  if (j.h !== expect.h || j.min !== expect.min) {
+    console.error(`clock mismatch «${input}» → ${j.h}:${j.min} expected ${expect.h}:${expect.min}`, intent);
+    process.exit(1);
+  }
+  if (expect.jd !== undefined && j.jd !== expect.jd) {
+    console.error(`day mismatch «${input}» → ${j.jd} expected ${expect.jd}`, j);
+    process.exit(1);
+  }
+  if (expect.jm !== undefined && j.jm !== expect.jm) {
+    console.error(`month mismatch «${input}» → ${j.jm} expected ${expect.jm}`, j);
+    process.exit(1);
+  }
+  console.log(`ok clock: «${input}» → ${j.jy}/${j.jm}/${j.jd} ${j.h}:${String(j.min).padStart(2, "0")}`);
+}
+
+assertReminderClock("یادآوری پرداخت قبض برای ۱۶ شهریور ساعت ۲۲ و ۱۷ دقیقه", {
+  jd: 16,
+  jm: 6,
+  h: 22,
+  min: 17,
+});
+assertReminderClock("یادآوری پرداخت قبض برای ۱۶ شهریور ساعت بیست و دو و هفده دقیقه", {
+  jd: 16,
+  jm: 6,
+  h: 22,
+  min: 17,
+});
+assertReminderClock("یادآوری پرداخت بدهی ساعت ۱۳:۳۰ تاریخ ۴/۴/۱۴۰۵", { jd: 4, jm: 4, h: 13, min: 30 });
+assertReminderClock("الارم فردا ساعت ۱۰ و ۵ دقیقه", { h: 10, min: 5 });
+assertReminderClock("یادم باشه ساعت ده و ربع", { h: 10, min: 15 });
+assertReminderClock("یادآوری ساعت ۸ شب و ۴۵ دقیقه", { h: 20, min: 45 });
+
+function assertOpenReminders(input: string, expect: { jd?: number; jm?: number; today?: boolean }) {
+  const intent = parseAssistantCommand(input, ctx);
+  if (intent.kind !== "open_reminders") {
+    console.error(`expected open_reminders for «${input}»`, intent);
+    process.exit(1);
+  }
+  const j = toJalali(intent.at);
+  if (!j) {
+    console.error(`no jalali for «${input}»`, intent.at);
+    process.exit(1);
+  }
+  if (expect.today) {
+    const today = toJalali(now);
+    if (!today || j.jy !== today.jy || j.jm !== today.jm || j.jd !== today.jd) {
+      console.error(`today mismatch «${input}» → ${j.jy}/${j.jm}/${j.jd}`, today);
+      process.exit(1);
+    }
+  }
+  if (expect.jd !== undefined && j.jd !== expect.jd) {
+    console.error(`day mismatch «${input}» → ${j.jd} expected ${expect.jd}`, j);
+    process.exit(1);
+  }
+  if (expect.jm !== undefined && j.jm !== expect.jm) {
+    console.error(`month mismatch «${input}» → ${j.jm} expected ${expect.jm}`, j);
+    process.exit(1);
+  }
+  console.log(`ok open: «${input}» → ${j.jy}/${j.jm}/${j.jd}`);
+}
+
+assertOpenReminders("برنامه امروز", { today: true });
+assertOpenReminders("یادآوری های امروز را نشان بده", { today: true });
+assertOpenReminders("یادآوری های ۲۰ شهریور", { jd: 20, jm: 6 });
+assertOpenReminders("برنامه ۲۰ شهریور", { jd: 20, jm: 6 });
+assertOpenReminders("برنامه های بیست شهریور", { jd: 20, jm: 6 });
+
 console.log("answer checks passed");
+
+
+const separate = splitAssistantCommands("لطفا دو تا نون دستور بعدی برنامه امروز");
+assert.deepEqual(separate.map(text => parseAssistantCommand(text, ctx).kind), ["invoice_item", "open_reminders"]);
+assert.equal(parseAssistantCommand("دو تا نون اضافه نکن", ctx).kind, "unknown");

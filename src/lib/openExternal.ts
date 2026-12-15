@@ -1,3 +1,5 @@
+import { isCapacitor } from "@/lib/isWebView";
+
 /**
  * باز کردن لینک‌های بیرونی به‌شکلی که هم در مرورگر و هم داخل WebView اپ (Capacitor)
  * درست کار کند. لینک‌هایی مثل `sms:`، `https://wa.me/...` و صفحه عمومی فروشگاه
@@ -7,11 +9,6 @@
  * باز می‌کند (به‌جای تلاش برای بارگذاری داخل WebView که برای schemeهایی مثل
  * `sms:` شکست می‌خورد). در مرورگر معمولی از یک anchor موقت استفاده می‌کنیم.
  */
-function isCapacitor(): boolean {
-  if (typeof window === "undefined") return false;
-  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-  return !!cap && (typeof cap.isNativePlatform === "function" ? cap.isNativePlatform() : true);
-}
 
 type NativeSharePlugin = {
   share?: (opts: {
@@ -59,8 +56,19 @@ export async function copyText(text: string): Promise<boolean> {
   return copyTextSafe(text);
 }
 
+/**
+ * اسکیم‌های مجاز. بدون این فهرست، اگر روزی مقداری که کاربر دیگری کنترل
+ * می‌کند (مثلاً لینک شبکه‌ی اجتماعی یک فروشگاه) به این تابع برسد، یک آدرس
+ * javascript: روی کلیک اجرا می‌شد — چون anchor.click() آن را اجرا می‌کند.
+ */
+const SAFE_SCHEMES = /^(https?|tel|sms|mailto|whatsapp|geo):/i;
+
 export function openExternal(url: string): void {
   if (typeof window === "undefined") return;
+  if (!SAFE_SCHEMES.test(String(url ?? "").trim())) {
+    console.warn("[openExternal] blocked unsupported scheme");
+    return;
+  }
 
   // داخل اپ اندروید: باز کردن با اپ پیش‌فرض سیستم (پیامک/واتساپ/مرورگر)
   if (isCapacitor()) {

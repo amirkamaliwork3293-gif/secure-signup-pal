@@ -26,6 +26,10 @@ import {
   getUnitDefs,
   COUNT_UNIT,
   isWeightUnit,
+  purchaseCreditRemaining,
+  customerAmbiguity,
+  supplierToCustomerInfo,
+  type Customer,
   type Product,
   type PurchaseItem,
   type Purchase,
@@ -33,12 +37,40 @@ import {
   type UnitDef,
 } from "@/lib/store";
 import { purchaseLineTotal, purchaseTotals } from "@/lib/invoice-math";
-import { filterAndRankSearch, personNameSearchFields } from "@/lib/search";
-import { QuantityStepper } from "@/components/QuantityStepper";
+import { searchProducts, filterAndRankSearch, personNameSearchFields } from "@/lib/search";
+import { QtyUnitInput, EntryUnitSwitch } from "@/components/QtyUnitInput";
+import { formatQtyWithUnit } from "@/lib/qty-format";
+import { MoneyInput } from "@/components/MoneyInput";
+import { InvoicePartyFieldsEditor } from "@/components/PartyFieldsEditor";
+import { CustomerChoiceDialog } from "@/components/CustomerChoiceDialog";
 import {
-  ShoppingBag, Plus, Trash2, Search, X, Package, Check,
-  ChevronDown, ChevronUp, Truck, History as HistoryIcon,
-  Pencil, Calendar, PlusCircle, Users,
+  cleanInvoiceFields,
+  pinnedInvoiceFields,
+  type InvoicePartyField,
+} from "@/lib/customer-fields";
+import {
+  newPurchaseLine,
+  purchaseQtyInProductUnit,
+  purchaseUnitCostInProductUnit,
+  switchPurchaseLineUnit,
+} from "@/lib/stock-moves";
+import { alternateEntryUnits, convertQuantity, roundQty, unitsConvertible } from "@/lib/units";
+import {
+  ShoppingBag,
+  Plus,
+  Trash2,
+  Search,
+  X,
+  Package,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Truck,
+  History as HistoryIcon,
+  Pencil,
+  Calendar,
+  PlusCircle,
+  Users,
 } from "lucide-react";
 import { z } from "zod";
 
@@ -49,81 +81,164 @@ export const Route = createFileRoute("/purchases")({
   head: () => ({
     meta: [
       { title: "فاکتور خرید | KAMIX" },
-      { name: "description", content: "ثبت خرید کالا از تامین‌کننده و به‌روزرسانی خودکار انبار و قیمت خرید." },
+      {
+        name: "description",
+        content: "ثبت خرید کالا از تامین‌کننده و به‌روزرسانی خودکار انبار و قیمت خرید.",
+      },
     ],
   }),
   component: PurchasesPage,
 });
 
-// ─── ویرایش یک قلم فاکتور خرید ───────────────────────────────────────────────
+// ─── یک قلم فاکتور خرید (ثبت جدید و ویرایش — یک ظاهر و یک منطق) ─────────────
 
-function EditablePurchaseItem({
+function sameName(a: string, b: string): boolean {
+  const n = (s: string) => s.trim().replace(/\s+/g, " ").replace(/ي/g, "ی").replace(/ك/g, "ک");
+  return !!n(a) && n(a) === n(b);
+}
+
+/** یک واحدِ کالا به واحد ورود همین ردیف (برای «+۱» روی کالای تکراری) */
+function oneProductUnitInLineUnit(it: PurchaseItem, productUnit?: string): number {
+  return convertQuantity(1, productUnit || it.unit, it.unit) || 1;
+}
+
+function PurchaseLineEditor({
   item,
   onChange,
   onRemove,
   unitDefs,
+  allProducts,
+  compact = false,
 }: {
   item: PurchaseItem;
   onChange: (updated: PurchaseItem) => void;
   onRemove: () => void;
   unitDefs: UnitDef[];
+  allProducts: Product[];
+  compact?: boolean;
 }) {
+  const product = item.productId ? allProducts.find((p) => p.id === item.productId) : undefined;
+  const productUnit = product?.unit || item.productUnit || item.unit || COUNT_UNIT;
+  const lineUnit = item.unit || productUnit;
+  const entryUnits = item.productId ? [productUnit, ...alternateEntryUnits(productUnit)] : [];
+  const converted = item.productId && unitsConvertible(lineUnit, productUnit);
+  const twin =
+    !item.productId && item.name.trim()
+      ? allProducts.find((p) => sameName(p.name, item.name))
+      : undefined;
+  const box = compact ? "bg-background" : "bg-card";
   return (
-    <li className="space-y-2 rounded-xl border border-border bg-background px-3 py-2">
+    <li className={`space-y-2 rounded-xl border border-border px-3 py-2.5 ${box}`}>
       <div className="flex items-center gap-2">
         <div className="min-w-0 flex-1">
           {item.productId ? (
-            <div className="truncate text-sm font-medium">{item.name}</div>
+            <div className="truncate text-sm font-semibold">{item.name}</div>
           ) : (
             <input
               value={item.name}
               onChange={(e) => onChange({ ...item, name: e.target.value })}
-              placeholder="نام کالا"
-              className="w-full rounded-lg border border-input bg-card px-2 py-1 text-sm outline-none focus:border-primary"
+              placeholder="نام کالای جدید"
+              className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm outline-none focus:border-primary"
             />
           )}
-          <div className="text-[11px] text-muted-foreground">جمع: {formatToman(purchaseLineTotal(item))}</div>
         </div>
-        <QuantityStepper
-          value={item.quantity}
-          min={0.001}
-          step={isWeightUnit(item.unit) ? 0.1 : 1}
-          allowDecimal={isWeightUnit(item.unit)}
-          onChange={(quantity) => onChange({ ...item, quantity: Math.max(0.001, quantity) })}
-        />
+        {entryUnits.length > 1 && (
+          <EntryUnitSwitch
+            units={entryUnits}
+            value={lineUnit}
+            onChange={(u) =>
+              onChange({ ...switchPurchaseLineUnit(item, u), productUnit: productUnit })
+            }
+          />
+        )}
         <button
           type="button"
           onClick={onRemove}
-          className="grid h-8 w-8 place-items-center rounded-lg text-destructive hover:bg-destructive/10"
+          className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-destructive hover:bg-destructive/10"
           title="حذف"
+          aria-label="حذف ردیف"
         >
-          <Trash2 className="h-3.5 w-3.5" />
+          <Trash2 className="h-4 w-4" />
         </button>
       </div>
-      <div className="flex items-center gap-2">
-        <label className="text-[11px] text-muted-foreground">قیمت خرید واحد:</label>
-        <input
-          inputMode="numeric"
-          value={item.buyPrice.toLocaleString("fa-IR")}
-          onChange={(e) => onChange({ ...item, buyPrice: Math.max(0, parseNumberInput(e.target.value)) })}
-          className="flex-1 rounded-lg border border-input bg-card px-2 py-1 text-xs outline-none focus:border-primary"
-        />
-        <span className="text-[11px] text-muted-foreground">تومان</span>
-      </div>
-      {!item.productId && (
-        <div className="flex items-center gap-2">
-          <label className="text-[11px] text-muted-foreground shrink-0">واحد:</label>
-          <select
-            value={item.unit || COUNT_UNIT}
-            onChange={(e) => onChange({ ...item, unit: e.target.value })}
-            className="flex-1 rounded-lg border border-input bg-card px-2 py-1 text-xs outline-none focus:border-primary"
-          >
-            {unitDefs.map((u) => (
-              <option key={u.name} value={u.name}>{u.name}</option>
-            ))}
-          </select>
-        </div>
+
+      {twin && (
+        <button
+          type="button"
+          onClick={() =>
+            onChange({
+              ...item,
+              productId: twin.id,
+              name: twin.name,
+              unit: twin.unit,
+              productUnit: twin.unit || COUNT_UNIT,
+              category: twin.category,
+              sellPrice: undefined,
+            })
+          }
+          className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-right text-[11px] text-amber-800 dark:text-amber-300"
+        >
+          «{twin.name}» از قبل در انبار هست — برای جلوگیری از کالای تکراری، روی همان ثبت شود
+        </button>
       )}
+
+      <div className="grid grid-cols-2 gap-2">
+        <MiniField label={`مقدار (${lineUnit})`}>
+          <QtyUnitInput
+            value={item.quantity}
+            unit={lineUnit}
+            onChange={(quantity) => onChange({ ...item, quantity })}
+          />
+        </MiniField>
+        <MiniField
+          label={lineUnit === COUNT_UNIT ? "قیمت خرید (هر عدد)" : `قیمت خرید هر ${lineUnit}`}
+        >
+          <MoneyInput
+            value={item.buyPrice}
+            onChange={(buyPrice) => onChange({ ...item, buyPrice })}
+            ariaLabel="قیمت خرید"
+          />
+        </MiniField>
+        {!item.productId && (
+          <>
+            <MiniField label="قیمت فروش پیشنهادی">
+              <MoneyInput
+                value={item.sellPrice || 0}
+                onChange={(sellPrice) => onChange({ ...item, sellPrice })}
+                ariaLabel="قیمت فروش پیشنهادی"
+              />
+            </MiniField>
+            <MiniField label="واحد">
+              <select
+                value={item.unit || COUNT_UNIT}
+                onChange={(e) => onChange({ ...item, unit: e.target.value })}
+                className="h-[38px] w-full rounded-lg border border-input bg-background px-2 text-sm outline-none focus:border-primary"
+              >
+                {unitDefs.map((u) => (
+                  <option key={u.name} value={u.name}>
+                    {u.name}
+                  </option>
+                ))}
+              </select>
+            </MiniField>
+          </>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+        {converted ? (
+          <span>
+            به انبار: {formatNumber(purchaseQtyInProductUnit(item, { unit: productUnit }))}{" "}
+            {productUnit} · قیمت خرید هر {productUnit}:{" "}
+            {formatToman(purchaseUnitCostInProductUnit(item, { unit: productUnit }))}
+          </span>
+        ) : (
+          <span />
+        )}
+        <span className="font-semibold text-foreground">
+          جمع: {formatToman(purchaseLineTotal(item))}
+        </span>
+      </div>
     </li>
   );
 }
@@ -169,25 +284,37 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
   const saveEdit = () => {
     const total = purchaseTotals(draft).total;
     const jd = parseJalaliInput(dateStr);
-    if (!jd) { setDateErr("تاریخ نامعتبر است. فرمت: ۱۴۰۳/۰۵/۱۲"); return; }
+    if (!jd) {
+      setDateErr("تاریخ نامعتبر است. فرمت: ۱۴۰۳/۰۵/۱۲");
+      return;
+    }
     // اگر ساعت وارد‌شده قابل تشخیص نبود، به‌جای صفر کردن ساعت، همان ساعت قبلی فاکتور حفظ می‌شود
     const prevTime = toJalali(saved.createdAt);
-    const tm = parseTimeInput(timeStr) ?? (prevTime ? { h: prevTime.h, min: prevTime.min } : { h: 0, min: 0 });
+    const tm =
+      parseTimeInput(timeStr) ??
+      (prevTime ? { h: prevTime.h, min: prevTime.min } : { h: 0, min: 0 });
     const newCreatedAt = jalaliToTimestamp(jd.jy, jd.jm, jd.jd, tm.h, tm.min);
     const updated = { ...draft, total, createdAt: newCreatedAt };
-    purchases.updateHistory(updated);
-    setSaved(updated);
-    setDraft(updated);
+    if (draft.items.some(item => !item.name.trim() || !(item.quantity > 0))) {
+      setDateErr("نام و تعداد مثبت برای هر ردیف لازم است.");
+      return;
+    }
+    const result = purchases.updateHistory(updated, saved);
+    if (!result) {
+      setDateErr("فاکتور ذخیره نشد. نسخهٔ تازهٔ فاکتور و وضعیت اتصال را بررسی کنید.");
+      return;
+    }
+    setSaved(result);
+    setDraft(result);
     setEditing(false);
     setAddQuery("");
     setDateErr(null);
   };
 
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (confirm("این فاکتور خرید از تاریخچه حذف شود؟ (تاثیری در موجودی فعلی انبار ندارد)")) {
-      purchases.deleteFromHistory(saved.id);
-    }
+    setConfirmDelete(true);
   };
 
   const updateItem = (idx: number, updated: PurchaseItem) => {
@@ -202,8 +329,12 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
     setDraft((d) => {
       const already = d.items.find((it) => it.productId === prod.id);
       const items = already
-        ? d.items.map((it) => (it.productId === prod.id ? { ...it, quantity: it.quantity + 1 } : it))
-        : [...d.items, { productId: prod.id, name: prod.name, quantity: 1, buyPrice: prod.buyPrice ?? 0, unit: prod.unit, category: prod.category }];
+        ? d.items.map((it) =>
+            it.productId === prod.id
+              ? { ...it, quantity: roundQty(it.quantity + oneProductUnitInLineUnit(it, prod.unit)) }
+              : it,
+          )
+        : [...d.items, newPurchaseLine(prod)];
       return { ...d, items };
     });
     setAddQuery("");
@@ -212,14 +343,25 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
   const addManualItem = () => {
     setDraft((d) => ({
       ...d,
-      items: [...d.items, { productId: "", name: "", quantity: 1, buyPrice: 0, sellPrice: 0, unit: COUNT_UNIT, category: catList[0]?.name || "" }],
+      items: [
+        ...d.items,
+        {
+          productId: "",
+          name: "",
+          quantity: 1,
+          buyPrice: 0,
+          sellPrice: 0,
+          unit: COUNT_UNIT,
+          category: catList[0]?.name || "",
+        },
+      ],
     }));
   };
 
   const matchingProducts = useMemo(() => {
     const q = addQuery.trim();
     if (!q) return [] as Product[];
-    return filterAndRankSearch(allProducts, q, (pr) => [pr.name, pr.code]).slice(0, 8);
+    return searchProducts(allProducts, q);
   }, [addQuery, allProducts]);
 
   const printP: Purchase = {
@@ -237,7 +379,9 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
         >
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="break-words text-sm font-semibold text-primary">{formatToman(saved.total)}</span>
+              <span className="break-words text-sm font-semibold text-primary">
+                {formatToman(saved.total)}
+              </span>
               <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
                 <Truck className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{saved.supplierName || "بدون نام تامین‌کننده"}</span>
@@ -249,13 +393,21 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
               )}
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">
-              {formatJalaliDateTime(saved.createdAt)} · {saved.items.length.toLocaleString("fa-IR")} قلم
+              {formatJalaliDateTime(saved.createdAt)} · {saved.items.length.toLocaleString("fa-IR")}{" "}
+              قلم
             </div>
           </div>
-          {isOpen ? <ChevronUp className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /> : <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
+          {isOpen ? (
+            <ChevronUp className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+          )}
         </button>
 
-        <div className="mt-2 flex flex-wrap items-center justify-end gap-0.5" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="mt-2 flex flex-wrap items-center justify-end gap-0.5"
+          onClick={(e) => e.stopPropagation()}
+        >
           <PurchaseActions p={printP} size="sm" />
           <button
             type="button"
@@ -281,8 +433,13 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
           {!editing && (
             <>
               {saved.supplierPhone && (
-                <div className="rounded-lg bg-accent px-3 py-2 text-xs text-muted-foreground" dir="ltr">
-                  <span className="font-medium text-foreground" dir="rtl">تلفن تامین‌کننده: </span>
+                <div
+                  className="rounded-lg bg-accent px-3 py-2 text-xs text-muted-foreground"
+                  dir="ltr"
+                >
+                  <span className="font-medium text-foreground" dir="rtl">
+                    تلفن تامین‌کننده:{" "}
+                  </span>
                   {saved.supplierPhone}
                 </div>
               )}
@@ -295,7 +452,16 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
               <ul className="space-y-1">
                 {saved.items.map((it, i) => (
                   <li key={i} className="flex justify-between text-xs text-muted-foreground">
-                    <span>{it.name} × {formatNumber(it.quantity)}</span>
+                    <span>
+                      {it.name} × {formatQtyWithUnit(it.quantity, it.unit)}
+                      {!allProducts.some(product => product.id === it.productId) && (
+                        <button type="button" className="mr-2 text-primary underline" onClick={e => {
+                          startEdit(e);
+                          setDraft(d => ({ ...d, items: d.items.map((row, index) =>
+                            index === i ? { ...row, productId: "" } : row) }));
+                        }}>بازبینی و افزودن به محصولات</button>
+                      )}
+                    </span>
                     <span>{formatToman(purchaseLineTotal(it))}</span>
                   </li>
                 ))}
@@ -313,7 +479,10 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
                 <div className="flex gap-2" dir="ltr">
                   <input
                     value={dateStr}
-                    onChange={(e) => { setDateStr(e.target.value); setDateErr(null); }}
+                    onChange={(e) => {
+                      setDateStr(e.target.value);
+                      setDateErr(null);
+                    }}
                     placeholder="1403/05/12"
                     inputMode="numeric"
                     className="flex-1 rounded-lg border border-input bg-card px-2 py-1.5 text-xs outline-none focus:border-primary"
@@ -380,12 +549,14 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
               {/* اقلام */}
               <ul className="space-y-2">
                 {draft.items.map((item, idx) => (
-                  <EditablePurchaseItem
+                  <PurchaseLineEditor
                     key={idx}
                     item={item}
                     onChange={(u) => updateItem(idx, u)}
                     onRemove={() => removeItem(idx)}
                     unitDefs={unitDefs}
+                    allProducts={allProducts}
+                    compact
                   />
                 ))}
               </ul>
@@ -411,7 +582,9 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
                           className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-accent"
                         >
                           <span className="truncate">{pr.name}</span>
-                          <span className="shrink-0 text-muted-foreground">موجودی: {formatNumber(pr.stock)}</span>
+                          <span className="shrink-0 text-muted-foreground">
+                            موجودی: {formatNumber(pr.stock)}
+                          </span>
                         </button>
                       </li>
                     ))}
@@ -439,9 +612,12 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
                   <div className="space-y-0.5 text-left text-sm">
                     {t.discount > 0 && (
                       <>
-                        <div className="text-xs text-muted-foreground">جمع اقلام: {formatToman(t.subtotal)}</div>
+                        <div className="text-xs text-muted-foreground">
+                          جمع اقلام: {formatToman(t.subtotal)}
+                        </div>
                         <div className="text-xs text-primary">
-                          تخفیف{t.discountPercent ? ` (٪${formatNumber(t.discountPercent)})` : ""}: {formatToman(t.discount)}
+                          تخفیف{t.discountPercent ? ` (٪${formatNumber(t.discountPercent)})` : ""}:{" "}
+                          {formatToman(t.discount)}
                         </div>
                       </>
                     )}
@@ -471,6 +647,53 @@ export function PurchaseCard({ p: initialP }: { p: Purchase }) {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* تایید حذف فاکتور خرید — با انتخاب کم شدن کالاها از انبار (مثل فاکتور فروش) */}
+      {confirmDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setConfirmDelete(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm space-y-3 rounded-2xl border border-border bg-card p-4 shadow-xl"
+          >
+            <div className="text-sm font-bold">حذف فاکتور خرید</div>
+            <p className="text-xs leading-6 text-muted-foreground">
+              هنگام ثبت این فاکتور، کالاهایش به موجودی انبار اضافه شده بود. اگر فاکتور اشتباه ثبت
+              شده، همان مقدار را از انبار کم کنید؛ اگر کالا واقعاً رسیده و فقط سند را پاک می‌کنید،
+              موجودی را دست نزنید.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                purchases.deleteFromHistory(saved.id, { unstock: true });
+                setConfirmDelete(false);
+              }}
+              className="w-full rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground"
+            >
+              حذف فاکتور + کم شدن کالاها از انبار
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                purchases.deleteFromHistory(saved.id);
+                setConfirmDelete(false);
+              }}
+              className="w-full rounded-xl border border-destructive/40 py-2.5 text-sm font-medium text-destructive"
+            >
+              فقط حذف فاکتور (بدون تغییر موجودی)
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(false)}
+              className="w-full rounded-xl border border-border py-2.5 text-sm"
+            >
+              انصراف
+            </button>
+          </div>
         </div>
       )}
     </li>
@@ -507,17 +730,15 @@ function PurchaseDiscountBox({
           <span className="text-[11px] text-muted-foreground">٪</span>
         </div>
         <div className="flex flex-1 items-center gap-1">
-          <input
-            inputMode="numeric"
-            value={discountAmount ? formatNumber(discountAmount) : ""}
-            onChange={(e) => {
-              const v = Math.max(0, parseNumberInput(e.target.value));
-              onChange({ discountAmount: v || undefined, discountPercent: undefined });
-            }}
+          <MoneyInput
+            value={discountAmount || 0}
+            onChange={(v) =>
+              onChange({ discountAmount: v || undefined, discountPercent: undefined })
+            }
             placeholder="مبلغ"
-            className="w-full rounded-lg border border-input bg-card px-2 py-1.5 text-xs outline-none focus:border-primary"
+            ariaLabel="مبلغ تخفیف"
+            className="w-full"
           />
-          <span className="text-[11px] text-muted-foreground">تومان</span>
         </div>
       </div>
     </div>
@@ -538,10 +759,14 @@ export function PurchasesPageInner() {
   const [draft, setDraft] = useState<Purchase>(emptyPurchase());
   const [supplierName, setSupplierName] = useState("");
   const [supplierPhone, setSupplierPhone] = useState("");
+  const [supplierCustomerId, setSupplierCustomerId] = useState<string | undefined>(undefined);
   const [showCustomerPicker, setShowCustomerPicker] = useState(false);
+  const [partyFields, setPartyFields] = useState<InvoicePartyField[]>([]);
+  const [ambiguous, setAmbiguous] = useState<Customer[] | null>(null);
   const [customerQuery, setCustomerQuery] = useState("");
   const [note, setNote] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("cash");
+  const [paidAmount, setPaidAmount] = useState(0);
   const [dateStr, setDateStr] = useState<string>(toJalaliInputDate(Date.now()));
   const [timeStr, setTimeStr] = useState<string>(toJalaliInputTime(Date.now()));
   const [dateErr, setDateErr] = useState<string | null>(null);
@@ -556,24 +781,34 @@ export function PurchasesPageInner() {
 
   const matches = useMemo(() => {
     if (!query.trim()) return [] as Product[];
-    return filterAndRankSearch(allProducts, query, (p) => [p.name, p.code]).slice(0, 6);
+    return searchProducts(allProducts, query);
   }, [query, allProducts]);
 
+  const [onlyMissing, setOnlyMissing] = useState(false);
+  const missingPurchases = useMemo(() => {
+    const ids = new Set(allProducts.map(product => product.id));
+    return history.filter(purchase => purchase.items.some(item => !ids.has(item.productId)));
+  }, [allProducts, history]);
+
   const filteredHistory = useMemo(() => {
+    const list = onlyMissing ? missingPurchases : history;
     const q = searchQ.trim();
-    if (!q) return history;
-    return filterAndRankSearch(history, q, (p) => [
+    if (!q) return list;
+    return filterAndRankSearch(list, q, (p) => [
       p.id,
       p.supplierName,
       p.supplierPhone,
       ...p.items.map((i) => i.name),
     ]);
-  }, [history, searchQ]);
+  }, [history, searchQ, onlyMissing, missingPurchases]);
 
   const matchingCustomers = useMemo(() => {
     const q = customerQuery.trim();
     if (!q) return customerList.slice(0, 8);
-    return filterAndRankSearch(customerList, q, (c) => [...personNameSearchFields(c), c.phone ?? ""]).slice(0, 8);
+    return filterAndRankSearch(customerList, q, (c) => [
+      ...personNameSearchFields(c),
+      c.phone ?? "",
+    ]).slice(0, 8);
   }, [customerList, customerQuery]);
 
   const totals = purchaseTotals(draft);
@@ -583,11 +818,12 @@ export function PurchasesPageInner() {
     setDraft((prev) => {
       const already = prev.items.find((it) => it.productId === p.id);
       const items = already
-        ? prev.items.map((it) => (it.productId === p.id ? { ...it, quantity: it.quantity + 1 } : it))
-        : [
-            ...prev.items,
-            { productId: p.id, name: p.name, quantity: 1, buyPrice: p.buyPrice ?? 0, unit: p.unit, category: p.category } as PurchaseItem,
-          ];
+        ? prev.items.map((it) =>
+            it.productId === p.id
+              ? { ...it, quantity: roundQty(it.quantity + oneProductUnitInLineUnit(it, p.unit)) }
+              : it,
+          )
+        : [...prev.items, newPurchaseLine(p)];
       return recalcPurchase({ ...prev, items });
     });
     setQuery("");
@@ -599,7 +835,15 @@ export function PurchasesPageInner() {
         ...prev,
         items: [
           ...prev.items,
-          { productId: "", name: "", quantity: 1, buyPrice: 0, sellPrice: 0, unit: COUNT_UNIT, category: catList[0]?.name || "" } as PurchaseItem,
+          {
+            productId: "",
+            name: "",
+            quantity: 1,
+            buyPrice: 0,
+            sellPrice: 0,
+            unit: COUNT_UNIT,
+            category: catList[0]?.name || "",
+          } as PurchaseItem,
         ],
       }),
     );
@@ -607,7 +851,16 @@ export function PurchasesPageInner() {
 
   const updateItem = (idx: number, patch: Partial<PurchaseItem>) => {
     setDraft((prev) =>
-      recalcPurchase({ ...prev, items: prev.items.map((it, i) => (i === idx ? { ...it, ...patch } : it)) }),
+      recalcPurchase({
+        ...prev,
+        items: prev.items.map((it, i) => (i === idx ? { ...it, ...patch } : it)),
+      }),
+    );
+  };
+
+  const replaceItem = (idx: number, next: PurchaseItem) => {
+    setDraft((prev) =>
+      recalcPurchase({ ...prev, items: prev.items.map((it, i) => (i === idx ? next : it)) }),
     );
   };
 
@@ -615,9 +868,10 @@ export function PurchasesPageInner() {
     setDraft((prev) => recalcPurchase({ ...prev, items: prev.items.filter((_, i) => i !== idx) }));
   };
 
-  const canSubmit = draft.items.length > 0 && draft.items.every((it) => it.quantity > 0 && it.name.trim());
+  const canSubmit =
+    draft.items.length > 0 && draft.items.every((it) => it.quantity > 0 && it.name.trim());
 
-  const submit = () => {
+  const submit = (picked?: Customer | "new") => {
     if (!canSubmit) {
       alert("حداقل یک کالا با نام، تعداد و قیمت خرید معتبر وارد کنید.");
       return;
@@ -629,29 +883,80 @@ export function PurchasesPageInner() {
       return;
     }
     const createdAt = jalaliToTimestamp(jd.jy, jd.jm, jd.jd, tm.h, tm.min);
-    purchases.archive(
+    if (paymentMethod === "credit" && !supplierName.trim() && !supplierPhone.trim()) {
+      alert(
+        "برای فاکتور خرید نسیه، نام یا تلفن تامین‌کننده را وارد کنید تا در بخش «مشتریان» به‌عنوان طلبکار ثبت شود.",
+      );
+      return;
+    }
+    // تامین‌کننده‌ای که با چند پرونده می‌خواند: انتخاب صریح کاربر، بدون حدس
+    let supplierId = supplierCustomerId;
+    let supplierRecord = supplierId ? customerList.find((c) => c.id === supplierId) : undefined;
+    if (!supplierId && (supplierName.trim() || supplierPhone.trim())) {
+      if (picked && picked !== "new") {
+        supplierId = picked.id;
+        supplierRecord = picked;
+      } else if (picked === "new") {
+        const info = supplierToCustomerInfo(supplierName, supplierPhone);
+        const created = customers.add({
+          firstName: info.firstName || info.phone || "تامین‌کننده",
+          lastName: info.lastName,
+          phone: info.phone,
+        });
+        supplierId = created.id;
+        supplierRecord = created;
+      } else {
+        const candidates = customerAmbiguity(supplierToCustomerInfo(supplierName, supplierPhone));
+        if (candidates.length) {
+          setAmbiguous(candidates);
+          return;
+        }
+      }
+    }
+    const fieldsForPurchase = cleanInvoiceFields(
+      partyFields.length || !supplierRecord ? partyFields : pinnedInvoiceFields(supplierRecord),
+    );
+    const paid =
+      paymentMethod === "credit"
+        ? Math.min(total, Math.max(0, Math.round(paidAmount || 0)))
+        : undefined;
+    const archived = purchases.archive(
       {
         ...draft,
         createdAt,
         supplierName: supplierName.trim() || undefined,
         supplierPhone: supplierPhone.trim() || undefined,
+        supplierCustomerId: supplierId,
+        supplierFields: fieldsForPurchase,
         note: note.trim() || undefined,
         paymentMethod,
+        paidAmount: paid,
         total,
         shopName: appSettings.shopName,
         shopLogoUrl: appSettings.logoUrl || undefined,
       },
       { keepCreatedAt: true },
     );
+    if (!archived) {
+      alert("فاکتور ذخیره نشد. وضعیت اتصال و دسترسی را بررسی کنید.");
+      return;
+    }
     setDraft(emptyPurchase());
     setSupplierName("");
     setSupplierPhone("");
+    setSupplierCustomerId(undefined);
+    setPartyFields([]);
     setNote("");
     setPaymentMethod("cash");
+    setPaidAmount(0);
     setDateStr(toJalaliInputDate(Date.now()));
     setTimeStr(toJalaliInputTime(Date.now()));
     setDateErr(null);
-    alert("فاکتور خرید ثبت شد و موجودی/قیمت خرید انبار به‌روزرسانی شد.");
+    alert(
+      paymentMethod === "credit"
+        ? "فاکتور خرید نسیه ثبت شد؛ تامین‌کننده در بخش مشتریان به طلبکاران اضافه شد و موجودی انبار به‌روز شد."
+        : "فاکتور خرید ثبت شد و موجودی/قیمت خرید انبار به‌روزرسانی شد.",
+    );
   };
 
   return (
@@ -670,9 +975,9 @@ export function PurchasesPageInner() {
       </div>
 
       <p className="mb-4 text-xs leading-6 text-muted-foreground">
-        کالاهایی که از تامین‌کننده می‌خرید اینجا ثبت کنید — موجودی و قیمت خرید کالاهای موجود
-        به‌طور خودکار به‌روزرسانی می‌شود، و کالای جدید هم مستقیماً به انبار اضافه می‌شود تا سود هر
-        فروش بعدی درست محاسبه شود.
+        کالاهایی که از تامین‌کننده می‌خرید اینجا ثبت کنید — موجودی و قیمت خرید کالاهای موجود به‌طور
+        خودکار به‌روزرسانی می‌شود، و کالای جدید هم مستقیماً به انبار اضافه می‌شود تا سود هر فروش
+        بعدی درست محاسبه شود.
       </p>
 
       <div className="mb-3 rounded-2xl border border-border bg-card p-3">
@@ -688,13 +993,16 @@ export function PurchasesPageInner() {
             className="w-full rounded-xl border border-input bg-background py-2.5 pr-9 pl-3 text-sm outline-none focus:border-primary"
           />
           {query && (
-            <button onClick={() => setQuery("")} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground">
+            <button
+              onClick={() => setQuery("")}
+              className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground"
+            >
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
         {matches.length > 0 && (
-          <ul className="mt-2 divide-y divide-border overflow-hidden rounded-xl border border-border">
+          <ul className="mt-2 max-h-64 divide-y divide-border overflow-y-auto rounded-xl border border-border">
             {matches.map((p) => (
               <li key={p.id}>
                 <button
@@ -723,85 +1031,38 @@ export function PurchasesPageInner() {
       </div>
 
       {draft.items.length > 0 && (
-        <div className="mb-3 space-y-2">
+        <ul className="mb-3 space-y-2">
           {draft.items.map((it, idx) => (
-            <div key={idx} className="rounded-2xl border border-border bg-card p-3">
-              <div className="flex items-center justify-between gap-2">
-                {it.productId ? (
-                  <span className="text-sm font-semibold">{it.name}</span>
-                ) : (
-                  <input
-                    value={it.name}
-                    onChange={(e) => updateItem(idx, { name: e.target.value })}
-                    placeholder="نام کالای جدید"
-                    className="flex-1 rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm outline-none focus:border-primary"
-                  />
-                )}
-                <button onClick={() => removeItem(idx)} className="text-destructive">
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-              <div className={`mt-2 grid gap-2 ${it.productId ? "grid-cols-2" : "grid-cols-2"}`}>
-                <MiniField label="تعداد">
-                  <input
-                    inputMode="decimal"
-                    value={formatNumber(it.quantity)}
-                    onChange={(e) => updateItem(idx, { quantity: parseNumberInput(e.target.value) })}
-                    className="w-full rounded-lg border border-input bg-background px-2 py-1.5 text-sm outline-none focus:border-primary"
-                  />
-                </MiniField>
-                <MiniField label="قیمت خرید (واحد)">
-                  <input
-                    inputMode="decimal"
-                    value={formatNumber(it.buyPrice)}
-                    onChange={(e) => updateItem(idx, { buyPrice: parseNumberInput(e.target.value) })}
-                    className="w-full rounded-lg border border-input bg-background px-2 py-1.5 text-sm outline-none focus:border-primary"
-                  />
-                </MiniField>
-                {!it.productId && (
-                  <>
-                    <MiniField label="قیمت فروش پیشنهادی">
-                      <input
-                        inputMode="decimal"
-                        value={formatNumber(it.sellPrice || 0)}
-                        onChange={(e) => updateItem(idx, { sellPrice: parseNumberInput(e.target.value) })}
-                        className="w-full rounded-lg border border-input bg-background px-2 py-1.5 text-sm outline-none focus:border-primary"
-                      />
-                    </MiniField>
-                    <MiniField label="واحد">
-                      <select
-                        value={it.unit || COUNT_UNIT}
-                        onChange={(e) => updateItem(idx, { unit: e.target.value })}
-                        className="w-full rounded-lg border border-input bg-background px-2 py-1.5 text-sm outline-none focus:border-primary"
-                      >
-                        {unitDefs.map((u) => (
-                          <option key={u.name} value={u.name}>{u.name}</option>
-                        ))}
-                      </select>
-                    </MiniField>
-                  </>
-                )}
-              </div>
-              <div className="mt-1.5 text-left text-xs text-muted-foreground">
-                جمع: {formatToman(purchaseLineTotal(it))}
-              </div>
-            </div>
+            <PurchaseLineEditor
+              key={idx}
+              item={it}
+              onChange={(u) => replaceItem(idx, u)}
+              onRemove={() => removeItem(idx)}
+              unitDefs={unitDefs}
+              allProducts={allProducts}
+            />
           ))}
-        </div>
+        </ul>
       )}
 
       <div className="mb-3 grid grid-cols-2 gap-2">
         <MiniField label="نام تامین‌کننده (اختیاری)">
           <input
             value={supplierName}
-            onChange={(e) => setSupplierName(e.target.value)}
+            onChange={(e) => {
+              setSupplierName(e.target.value);
+              setSupplierCustomerId(undefined);
+            }}
             className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
           />
         </MiniField>
         <MiniField label="تلفن تامین‌کننده (اختیاری)">
           <input
             value={supplierPhone}
-            onChange={(e) => setSupplierPhone(e.target.value)}
+            onChange={(e) => {
+              setSupplierPhone(e.target.value);
+              setSupplierCustomerId(undefined);
+            }}
             dir="ltr"
             className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
           />
@@ -819,7 +1080,11 @@ export function PurchasesPageInner() {
             <Users className="h-3.5 w-3.5 text-primary" />
             انتخاب از مشتریان ثبت‌شده
           </span>
-          {showCustomerPicker ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          {showCustomerPicker ? (
+            <ChevronUp className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5" />
+          )}
         </button>
         {showCustomerPicker && (
           <div className="mt-2">
@@ -830,7 +1095,9 @@ export function PurchasesPageInner() {
               className="w-full rounded-lg border border-input bg-background px-2 py-1.5 text-xs outline-none focus:border-primary"
             />
             {matchingCustomers.length === 0 ? (
-              <div className="mt-2 text-center text-[11px] text-muted-foreground">مشتری‌ای پیدا نشد.</div>
+              <div className="mt-2 text-center text-[11px] text-muted-foreground">
+                مشتری‌ای پیدا نشد.
+              </div>
             ) : (
               <ul className="mt-1.5 max-h-44 space-y-1 overflow-y-auto">
                 {matchingCustomers.map((c) => (
@@ -840,13 +1107,19 @@ export function PurchasesPageInner() {
                       onClick={() => {
                         setSupplierName(customerFullName(c));
                         setSupplierPhone(c.phone ?? "");
+                        setSupplierCustomerId(c.id);
+                        setPartyFields(pinnedInvoiceFields(c));
                         setShowCustomerPicker(false);
                         setCustomerQuery("");
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-accent"
                     >
                       <span className="truncate">{customerFullName(c)}</span>
-                      {c.phone && <span dir="ltr" className="shrink-0 text-muted-foreground">{c.phone}</span>}
+                      {c.phone && (
+                        <span dir="ltr" className="shrink-0 text-muted-foreground">
+                          {c.phone}
+                        </span>
+                      )}
                     </button>
                   </li>
                 ))}
@@ -860,6 +1133,15 @@ export function PurchasesPageInner() {
             </Link>
           </div>
         )}
+      </div>
+
+      <div className="mb-3">
+        <InvoicePartyFieldsEditor
+          customer={customerList.find((c) => c.id === supplierCustomerId)}
+          value={partyFields}
+          onChange={setPartyFields}
+          title="اطلاعات تکمیلی تامین‌کننده روی این فاکتور"
+        />
       </div>
 
       <div className="mb-3">
@@ -881,7 +1163,10 @@ export function PurchasesPageInner() {
         <div className="flex gap-2" dir="ltr">
           <input
             value={dateStr}
-            onChange={(e) => { setDateStr(e.target.value); setDateErr(null); }}
+            onChange={(e) => {
+              setDateStr(e.target.value);
+              setDateErr(null);
+            }}
             placeholder="1403/05/12"
             inputMode="numeric"
             className="flex-1 rounded-xl border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary"
@@ -905,7 +1190,9 @@ export function PurchasesPageInner() {
               key={m}
               onClick={() => setPaymentMethod(m)}
               className={`rounded-xl border py-2 text-xs font-medium ${
-                paymentMethod === m ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-foreground"
+                paymentMethod === m
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border text-muted-foreground"
               }`}
             >
               {PAYMENT_LABEL[m]}
@@ -913,6 +1200,33 @@ export function PurchasesPageInner() {
           ))}
         </div>
       </div>
+
+      {paymentMethod === "credit" && draft.items.length > 0 && (
+        <div className="mb-3 space-y-1.5 rounded-2xl border border-dashed border-border bg-card p-3">
+          <label className="block text-[11px] font-medium text-muted-foreground">
+            مبلغ پرداخت‌شده نقد (اختیاری) — بقیه به‌عنوان طلب تامین‌کننده ثبت می‌شود
+          </label>
+          <MoneyInput value={paidAmount} onChange={setPaidAmount} ariaLabel="مبلغ پرداخت‌شده" />
+          <div className="flex justify-between text-[11px] text-muted-foreground">
+            <span>
+              جمع کل: <b className="text-foreground">{formatToman(total)}</b>
+            </span>
+            <span>
+              باقی‌مانده (طلبکار):{" "}
+              <b className="text-sky-700 dark:text-sky-400">
+                {formatToman(
+                  purchaseCreditRemaining({
+                    ...draft,
+                    paymentMethod: "credit",
+                    paidAmount,
+                    total,
+                  }),
+                )}
+              </b>
+            </span>
+          </div>
+        </div>
+      )}
 
       <div className="mb-3">
         <PurchaseDiscountBox
@@ -930,7 +1244,9 @@ export function PurchasesPageInner() {
               <span>{formatToman(totals.subtotal)}</span>
             </div>
             <div className="flex items-center justify-between text-xs text-primary">
-              <span>تخفیف{totals.discountPercent ? ` (٪${formatNumber(totals.discountPercent)})` : ""}</span>
+              <span>
+                تخفیف{totals.discountPercent ? ` (٪${formatNumber(totals.discountPercent)})` : ""}
+              </span>
               <span>{formatToman(totals.discount)}</span>
             </div>
           </>
@@ -942,7 +1258,7 @@ export function PurchasesPageInner() {
       </div>
 
       <button
-        onClick={submit}
+        onClick={() => submit()}
         disabled={!canSubmit}
         className="mb-6 flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"
       >
@@ -951,12 +1267,19 @@ export function PurchasesPageInner() {
       </button>
 
       <div className="rounded-2xl border border-border bg-card p-4">
-        <button onClick={() => setShowHistory((v) => !v)} className="flex w-full items-center justify-between gap-2">
+        <button
+          onClick={() => setShowHistory((v) => !v)}
+          className="flex w-full items-center justify-between gap-2"
+        >
           <span className="flex items-center gap-2 text-sm font-bold">
             <HistoryIcon className="h-4 w-4 text-primary" />
             تاریخچه فاکتورهای خرید ({formatNumber(history.length)})
           </span>
-          {showHistory ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
+          {showHistory ? (
+            <ChevronUp className="h-4 w-4 text-muted-foreground" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-muted-foreground" />
+          )}
         </button>
         {showHistory && (
           <div className="mt-3 space-y-3">
@@ -970,23 +1293,39 @@ export function PurchasesPageInner() {
                   className="w-full rounded-xl border border-input bg-background py-2 pr-9 pl-3 text-sm outline-none focus:border-primary"
                 />
                 {searchQ && (
-                  <button onClick={() => setSearchQ("")} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground">
+                  <button
+                    onClick={() => setSearchQ("")}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground"
+                  >
                     <X className="h-4 w-4" />
                   </button>
                 )}
               </div>
             )}
 
+            {(missingPurchases.length > 0 || onlyMissing) && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={onlyMissing} onChange={e => setOnlyMissing(e.target.checked)} />
+                فاکتورهای دارای کالای خارج از فهرست محصولات ({formatNumber(missingPurchases.length)})
+              </label>
+            )}
+
             {history.length === 0 && (
-              <p className="py-4 text-center text-xs text-muted-foreground">هنوز فاکتور خریدی ثبت نشده.</p>
+              <p className="py-4 text-center text-xs text-muted-foreground">
+                هنوز فاکتور خریدی ثبت نشده.
+              </p>
             )}
             {history.length > 0 && filteredHistory.length === 0 && (
-              <p className="py-4 text-center text-xs text-muted-foreground">فاکتوری با این مشخصات یافت نشد.</p>
+              <p className="py-4 text-center text-xs text-muted-foreground">
+                فاکتوری با این مشخصات یافت نشد.
+              </p>
             )}
             {filteredHistory.length > 0 && (
               <>
                 {searchQ.trim() && (
-                  <p className="text-xs text-muted-foreground">{formatNumber(filteredHistory.length)} فاکتور یافت شد</p>
+                  <p className="text-xs text-muted-foreground">
+                    {formatNumber(filteredHistory.length)} فاکتور یافت شد
+                  </p>
                 )}
                 <ul className="space-y-2">
                   {filteredHistory.map((p) => (
@@ -998,6 +1337,17 @@ export function PurchasesPageInner() {
           </div>
         )}
       </div>
+      {ambiguous && (
+        <CustomerChoiceDialog
+          candidates={ambiguous}
+          typedName={supplierName.trim()}
+          onCancel={() => setAmbiguous(null)}
+          onPick={(c) => {
+            setAmbiguous(null);
+            submit(c);
+          }}
+        />
+      )}
     </Layout>
   );
 }

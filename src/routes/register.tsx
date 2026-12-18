@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { openCheckoutAccount, getPublicSettings } from "@/lib/auth.functions";
 import { checkoutPhone } from "@/lib/checkout-phone";
-import { SubscriptionHeader } from "@/components/SubscriptionHeader";
+import { AccountBrand, AccountField, AccountProgress, SubscriptionHeader } from "@/components/SubscriptionHeader";
 import { TurnstileWidget } from "@/components/TurnstileWidget";
 import { clientTurnstileSiteKey } from "@/lib/turnstile";
 
@@ -90,37 +90,76 @@ function RegisterPage() {
   return (
     <main dir="rtl" className="subscription-page">
       <div className="subscription-frame">
-        <SubscriptionHeader title="شروع کار با کامیکس" />
-        <form onSubmit={submit} className="subscription-panel space-y-5">
+        <SubscriptionHeader title="ثبت‌نام" />
+        <form onSubmit={submit} className="subscription-panel space-y-4">
+          <AccountBrand />
           <h2 className="subscription-title">ساخت حساب کاربری</h2>
           <div>
-            <label htmlFor="signup-phone" className="mb-2 block font-semibold">شماره موبایل</label>
-            <input id="signup-phone" type="tel" dir="ltr" autoComplete="username" required
-              placeholder="0912 345 6789" value={phone} onChange={(e) => setPhone(e.target.value)}
-              className="signup-input" />
+            <label htmlFor="signup-phone" className="mb-2 block font-semibold">
+              شماره موبایل
+            </label>
+            <AccountField kind="phone" filled={!!phone.trim()}>
+              <input
+                id="signup-phone"
+                type="tel"
+                dir="ltr"
+                autoComplete="username"
+                required
+                placeholder="0912 345 6789"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                className="signup-input"
+              />
+            </AccountField>
           </div>
           <div>
-            <label htmlFor="signup-password" className="mb-2 block font-semibold">رمز عبور</label>
-            <div className="relative">
-              <input id="signup-password" type={show ? "text" : "password"} autoComplete="new-password"
-                dir="ltr" required minLength={8} value={password} aria-describedby="signup-password-hint"
-                onChange={(e) => setPassword(e.target.value)} className="signup-input pr-12" />
-              <button type="button" aria-label={show ? "پنهان کردن رمز" : "نمایش رمز"}
-                onClick={() => setShow(!show)} className="absolute inset-y-0 right-0 grid w-12 place-items-center rounded-xl text-muted-foreground">
+            <label htmlFor="signup-password" className="mb-2 block font-semibold">
+              رمز عبور
+            </label>
+            <AccountField kind="password" filled={!!password}>
+              <input
+                id="signup-password"
+                type={show ? "text" : "password"}
+                autoComplete="new-password"
+                dir="ltr"
+                required
+                minLength={8}
+                value={password}
+                aria-describedby="signup-password-hint"
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="signup-input"
+              />
+              <button
+                type="button"
+                aria-label={show ? "پنهان کردن رمز" : "نمایش رمز"}
+                onClick={() => setShow(!show)}
+              >
                 {show ? <EyeOff size={19} /> : <Eye size={19} />}
               </button>
-            </div>
-            <small id="signup-password-hint" className="mt-2 block text-muted-foreground">حداقل ۸ کاراکتر شامل حرف و عدد</small>
+            </AccountField>
+            <small id="signup-password-hint" className="mt-2 block text-muted-foreground">
+              حداقل ۸ کاراکتر شامل حرف و عدد
+            </small>
           </div>
           {siteKey && <TurnstileWidget siteKey={siteKey} onToken={setToken} resetSignal={reset} />}
-          {error && <p role="alert" className="text-destructive">{error}</p>}
-          <button disabled={busy || Boolean(siteKey && !token)}
-            className="subscription-action">
-            {busy ? "در حال بررسی…" : "ادامه و انتخاب اشتراک"}
-            <ArrowLeft size={18} />
-          </button>
-          <p className="text-center text-sm text-muted-foreground">حساب دارید؟{" "}
-            <Link to="/login" className="font-bold text-primary underline-offset-4 hover:underline">وارد شوید</Link>
+          {error && (
+            <p role="alert" className="text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="account-submit">
+            <button disabled={busy || Boolean(siteKey && !token)} className="subscription-action">
+              {busy ? "در حال بررسی…" : "ادامه و انتخاب اشتراک"}
+              <ArrowLeft size={18} />
+            </button>
+          </div>
+          <AccountProgress first={!!phone.trim()} second={!!password} />
+          <p className="account-footer">
+            حساب دارید؟{" "}
+            <Link to="/login" className="font-bold text-primary underline-offset-4 hover:underline">
+              وارد شوید
+            </Link>
           </p>
         </form>
       </div>

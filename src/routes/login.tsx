@@ -1,10 +1,11 @@
+import { AccountBrand, AccountField, AccountProgress, SubscriptionHeader } from "@/components/SubscriptionHeader";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { supabase } from "@/lib/supabase";
 import { verifyAdminLogin } from "@/lib/auth.functions";
 import { LoginHelpDialog } from "@/components/LoginHelpDialog";
-import { Receipt, Eye, EyeOff, Loader2, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, Loader2 } from "lucide-react";
 
 import { checkoutPhone } from "@/lib/checkout-phone";
 
@@ -46,7 +47,10 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
     if (loading) return;
     setError("");
     const u = username.trim();
-    if (!u || !password) { setError("یوزرنیم و رمز عبور را وارد کنید."); return; }
+    if (!u || !password) {
+      setError("یوزرنیم و رمز عبور را وارد کنید.");
+      return;
+    }
 
     setLoading(true);
 
@@ -61,7 +65,11 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
           access_token: res.access_token,
           refresh_token: res.refresh_token,
         });
-        if (err) { setError(err.message); setLoading(false); return; }
+        if (err) {
+          setError(err.message);
+          setLoading(false);
+          return;
+        }
         navigate({ to: "/admin" });
       } catch (e: any) {
         setError(e?.message || "یوزرنیم یا رمز عبور ادمین اشتباه است.");
@@ -74,7 +82,10 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
     try {
       const phone = checkoutPhone(u);
       const identifier = /^09\d{9}$/.test(phone) ? phone : u;
-      let { error: err } = await supabase.auth.signInWithPassword({ email: toEmail(identifier), password });
+      let { error: err } = await supabase.auth.signInWithPassword({
+        email: toEmail(identifier),
+        password,
+      });
       if (err?.message.includes("Invalid login") && identifier !== u) {
         // Older accounts may have a literal username that resembles a formatted phone number.
         ({ error: err } = await supabase.auth.signInWithPassword({ email: toEmail(u), password }));
@@ -83,8 +94,11 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
         if (err.message.includes("Invalid login")) {
           setError("یوزرنیم یا رمز عبور اشتباه است.");
         } else {
-          setError(err.name === "AuthRetryableFetchError" || /timeout|failed to fetch/i.test(err.message)
-            ? connectionError : err.message);
+          setError(
+            err.name === "AuthRetryableFetchError" || /timeout|failed to fetch/i.test(err.message)
+              ? connectionError
+              : err.message,
+          );
         }
         return;
       }
@@ -97,97 +111,82 @@ export function LoginPage({ adminMode = false }: { adminMode?: boolean } = {}) {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4">
-      <div className="mb-6 flex flex-col items-center gap-2">
-        <div className="grid h-14 w-14 place-items-center rounded-2xl bg-gradient-primary shadow-elegant">
-          <Receipt className="h-7 w-7 text-primary-foreground" />
-        </div>
-        <div className="text-center">
-          <div className="text-xl font-bold kamali-brand">KAMIX</div>
-          <div className="text-xs text-muted-foreground">مدیریت فروش، انبار و حساب‌ها</div>
-        </div>
-      </div>
-
-      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-6 shadow-card">
-        {adminMode ? (
-          <div className="mb-5 flex items-center justify-center gap-1.5 rounded-xl bg-muted py-2 text-sm font-medium">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            ورود مدیر سیستم
-          </div>
-        ) : (
-          <div className="mb-5 text-center text-sm font-medium text-foreground">ورود کاربر</div>
-        )}
-
-        <div className="space-y-3">
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">{adminMode ? "نام کاربری" : "شماره موبایل یا نام کاربری قبلی"}</label>
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-              placeholder={adminMode ? "یوزرنیم مدیر" : "شماره موبایل یا نام کاربری"}
-              dir="ltr"
-              autoComplete="username"
-              className="w-full rounded-xl border border-input bg-background px-3 py-2.5 text-sm outline-none focus:border-primary"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">رمز عبور</label>
-            <div className="relative">
-              <input
-                type={showPass ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-                placeholder="••••••••"
-                dir="ltr"
-                autoComplete="current-password"
-                className="w-full rounded-xl border border-input bg-background px-3 py-2.5 pl-10 text-sm outline-none focus:border-primary"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPass((v) => !v)}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
-              >
-                {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+    <>
+      <main dir="rtl" className="subscription-page">
+        <div className="subscription-frame">
+          <SubscriptionHeader title={adminMode ? "ورود مدیر سیستم" : "ورود به حساب"} />
+          <section className="subscription-panel space-y-4">
+            <AccountBrand />
+            <div>
+              <h2 className="subscription-title">خوش برگشتید</h2>
+              <p className="account-note">برای ورود، اطلاعات حساب خود را وارد کنید.</p>
+            </div>
+            <div>
+              <label htmlFor="login-user">
+                {adminMode ? "نام کاربری" : "شماره موبایل یا نام کاربری قبلی"}
+              </label>
+              <AccountField kind="user" filled={!!username.trim()}>
+                <input
+                  id="login-user"
+                  className="signup-input"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
+                  placeholder={adminMode ? "نام کاربری مدیر" : "شماره موبایل یا نام کاربری"}
+                  dir="ltr"
+                  autoComplete="username"
+                />
+              </AccountField>
+            </div>
+            <div>
+              <div className="flex justify-between">
+                <label htmlFor="login-password">رمز عبور</label>
+                {!adminMode && <Link to="/forgot-password">فراموش کرده‌اید؟</Link>}
+              </div>
+              <AccountField kind="password" filled={!!password}>
+                <input
+                  id="login-password"
+                  className="signup-input"
+                  type={showPass ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
+                  placeholder="••••••••"
+                  dir="ltr"
+                  autoComplete="current-password"
+                />
+                <button
+                  type="button"
+                  aria-label={showPass ? "پنهان کردن رمز" : "نمایش رمز"}
+                  onClick={() => setShowPass((v) => !v)}
+                >
+                  {showPass ? <EyeOff size={17} /> : <Eye size={17} />}
+                </button>
+              </AccountField>
+            </div>
+            {error && (
+              <p role="alert" className="text-destructive">
+                {error}
+              </p>
+            )}
+            <div className="account-submit">
+              <button onClick={handleSubmit} disabled={loading} className="subscription-action">
+                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+                ورود به سیستم
               </button>
             </div>
+            <AccountProgress first={!!username.trim()} second={!!password} />
+            {!adminMode && (
+              <p className="account-footer">
+                حساب ندارید؟ <Link to="/register">ثبت‌نام کنید</Link>
+              </p>
+            )}
+          </section>
+          <div className="text-center">
+            <LoginHelpDialog />
           </div>
-
-          {error && (
-            <div className="rounded-xl bg-destructive/10 px-3 py-2.5 text-xs text-destructive">{error}</div>
-          )}
-
-          <button
-            onClick={handleSubmit}
-            disabled={loading}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60"
-          >
-            {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-            ورود به سیستم
-          </button>
         </div>
-
-        {!adminMode && (
-          <div className="mt-5 space-y-2 text-center text-xs text-muted-foreground">
-            <div>
-              رمز عبور را فراموش کرده‌اید؟{" "}
-              <Link to="/forgot-password" className="font-semibold text-primary hover:underline">
-                درخواست بازیابی
-              </Link>
-            </div>
-            <div>
-              حساب ندارید؟{" "}
-              <Link to="/register" className="font-semibold text-primary hover:underline">
-                ثبت‌نام کنید
-              </Link>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <LoginHelpDialog />
-    </div>
+      </main>
+    </>
   );
 }

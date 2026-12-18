@@ -254,10 +254,10 @@ function RenewPage() {
   return (
     <main dir="rtl" className="subscription-page">
       <div className="subscription-frame subscription-checkout">
-        <SubscriptionHeader title={state.status === "pending" ? "خرید اشتراک کامیکس" : "تمدید اشتراک"} account={username} />
+        <SubscriptionHeader checkout title={state.status === "pending" ? "خرید اشتراک" : "تمدید اشتراک"} account={username} />
         <div className="subscription-panel space-y-5">
         {isActive && (
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-6 text-emerald-700 dark:text-emerald-400">
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-6 text-emerald-300">
             {daysLeft > 0 ? (
               <>
                 اشتراک فعلی شما <strong>{daysLeft.toLocaleString("fa-IR")} روز</strong> دیگر اعتبار دارد. مدت پلن جدید
@@ -271,7 +271,7 @@ function RenewPage() {
 
         <div>
           <h2 className="subscription-title mb-4">انتخاب اشتراک</h2>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="subscription-plans">
             {visiblePlans.map((p) => {
               const cfg = plansCfg[p];
               const orig = cfg.price;

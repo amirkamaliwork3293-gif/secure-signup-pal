@@ -1,13 +1,5 @@
-/**
- * آدرس پروژهٔ سوپابیس محرمانه نیست.
- *
- * آدرس زندهٔ kamixapp.ir از هدر CSP سرور خوانده شده
- * (connect-src → https://rhyxwmeiayebfnmibuiv.supabase.co).
- * مقدار supabase/config.toml ممکن است پروژهٔ دیگری باشد؛ برای سایت از این
- * پیش‌فرض استفاده می‌شود تا نبودن VITE_SUPABASE_URL در بیلد Vite سایت را
- * نخواباند. اگر متغیر محیطی باشد، همان اولویت دارد.
- */
-export const DEFAULT_SUPABASE_URL = "https://rhyxwmeiayebfnmibuiv.supabase.co";
+/** Default public endpoint for Kamix on Liara. */
+export const DEFAULT_SUPABASE_URL = "https://api.kamixapp.ir";
 
 function trimSlash(value: string): string {
   return value.replace(/\/+$/, "");

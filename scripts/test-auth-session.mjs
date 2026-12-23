@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import {
   STAY_SIGNED_IN_KEY,
+  hasStoredAuthSession,
   classifyUserAccess,
   clearStaySignedIn,
   pickProfileForSession,
@@ -15,6 +16,17 @@ import {
   synthesizeProfileFromSession,
   writeStaySignedIn,
 } from "../src/lib/auth-session.ts";
+
+{
+  const url = "https://api.kamixapp.ir";
+  const values = new Map([["sb-previous-auth-token", "old"]]);
+  const storage = { getItem: (key) => values.get(key) ?? null };
+  assert.equal(hasStoredAuthSession(url, storage), false);
+  values.set("sb-api-auth-token", "current");
+  assert.equal(hasStoredAuthSession(url, storage), true);
+  assert.equal(values.get("sb-previous-auth-token"), "old");
+  assert.equal(hasStoredAuthSession(url, { getItem() { throw new Error("blocked"); } }), false);
+}
 
 const session = {
   id: "u1",

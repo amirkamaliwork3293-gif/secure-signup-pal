@@ -173,19 +173,19 @@ export function shouldRestoreDeviceSession(opts: {
   return Boolean(opts.stayUserId);
 }
 
-/** آیا نشست سوپابیس هنوز روی این دستگاه ذخیره است (حتی اگر توکنش منقضی شده باشد)؟ */
+/** Match supabase-js's default key for the active endpoint only.
+ * A previous project's token cannot refresh the current session.
+ */
 export function hasStoredAuthSession(
-  storage?: { length: number; key(i: number): string | null; getItem(k: string): string | null } | null,
+  supabaseUrl: string,
+  storage?: Pick<Storage, "getItem">,
 ): boolean {
-  const s = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
-  if (!s) return false;
   try {
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k && /^sb-.+-auth-token$/.test(k) && s.getItem(k)) return true;
-    }
+    const store = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+    const ref = new URL(supabaseUrl).hostname.split(".")[0];
+    return Boolean(store?.getItem(`sb-${ref}-auth-token`));
   } catch {
-    /* حافظه در دسترس نیست */
+    // Storage may be unavailable in private browsing.
+    return false;
   }
-  return false;
 }

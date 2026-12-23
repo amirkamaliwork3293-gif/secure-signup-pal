@@ -251,15 +251,15 @@ export function Layout({ children }: { children: ReactNode }) {
         >
           <span className="flex items-center gap-2">
             <CloudOff className="h-3.5 w-3.5 shrink-0" />
-            ارتباط این دستگاه با حساب قطع شده است؛ تغییرات روی سرور ذخیره نمی‌شود و اطلاعات
-            دستگاه‌های دیگر به این دستگاه نمی‌رسد. اطلاعات همین دستگاه محفوظ می‌ماند.
+            برای همگام‌سازی، یک بار با همان حساب دوباره وارد شوید. تا آن زمان تغییرات فقط روی
+            این دستگاه می‌مانند.
           </span>
           <button
             type="button"
             onClick={signInAgain}
             className="rounded-md bg-background px-3 py-1 text-xs font-bold text-foreground"
           >
-            ورود دوباره
+            ورود دوباره برای همگام‌سازی
           </button>
         </div>
       )}

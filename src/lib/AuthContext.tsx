@@ -2,6 +2,7 @@
  * AuthContext — session + profile + subscription expiry awareness.
  */
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { resolveSupabaseUrl } from "@/integrations/supabase/public-config";
 import type { Session } from "@supabase/supabase-js";
 import { supabase, type UserProfile } from "@/lib/supabase";
 import {
@@ -246,6 +247,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ) {
       const local = restoreDeviceAuth();
       if (local) {
+        setNeedsSignIn(!hasStoredAuthSession(resolveSupabaseUrl()));
         setState(local);
         return;
       }
@@ -415,7 +417,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
         // نشستی روی دستگاه نمانده (سرور آن را باطل کرده): فقط ورود دوباره کمک می‌کند
-        setNeedsSignIn(!hasStoredAuthSession());
+        setNeedsSignIn(!hasStoredAuthSession(resolveSupabaseUrl()));
       } catch {
         /* شبکه — دفعهٔ بعد */
       } finally {

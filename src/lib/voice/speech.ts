@@ -17,7 +17,11 @@
 
 export type SpeechEngine = "native" | "web" | "record" | "none";
 
+const SILENCE_MS = 4000;
+
 export type StartHandlers = {
+  onActivity?: () => void;
+  onSpeechStart?: () => void;
   onPartial?: (text: string) => void;
   onResult: (text: string) => void;
   onError: (message: string) => void;
@@ -46,7 +50,7 @@ function notifyUnavailable(h: StartHandlers, message: string) {
 
 // ─── پل نیتیو (KamaliVoice) — تشخیص گفتار روی خود اندروید ────────────────────
 
-type NativeSpeechBridge = { start?: () => void; stop?: () => void };
+type NativeSpeechBridge = { startDictation?: () => void; start?: () => void; stop?: () => void };
 
 function nativeBridge(): NativeSpeechBridge | null {
   if (typeof window === "undefined") return null;
@@ -56,18 +60,23 @@ function nativeBridge(): NativeSpeechBridge | null {
 
 type NativeSpeechEvent = CustomEvent<{ text?: string; error?: string }>;
 
-function createNativeRecognizer(): Recognizer {
+function createNativeRecognizer(continuous: boolean): Recognizer {
   let resultListener: ((ev: Event) => void) | null = null;
   let partialListener: ((ev: Event) => void) | null = null;
   let errorListener: ((ev: Event) => void) | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let handlers: StartHandlers | undefined;
+  const begin = () => handlers?.onSpeechStart?.();
   const ready = () => {
+    handlers?.onActivity?.();
     if (timeoutTimer) clearTimeout(timeoutTimer);
   };
 
   const removeListeners = () => {
     if (typeof window === "undefined") return;
+    handlers = undefined;
+    window.removeEventListener("kamali-native-speech-begin", begin);
     window.removeEventListener("kamali-native-speech-ready", ready);
     if (resultListener) window.removeEventListener("kamali-native-speech-result", resultListener);
     if (partialListener) window.removeEventListener("kamali-native-speech-partial", partialListener);
@@ -93,6 +102,8 @@ function createNativeRecognizer(): Recognizer {
       }
       removeListeners();
 
+      handlers = h;
+      window.addEventListener("kamali-native-speech-begin", begin);
       partialListener = (ev: Event) => {
         const text = (ev as NativeSpeechEvent).detail?.text ?? "";
         if (text) {
@@ -130,7 +141,8 @@ function createNativeRecognizer(): Recognizer {
       }, 12000);
 
       try {
-        b.start?.();
+        if (continuous && b.startDictation) b.startDictation();
+        else b.start?.();
       } catch (e) {
         removeListeners();
         h.onError("میکروفون شروع نشد: " + String((e as Error)?.message ?? e));
@@ -162,6 +174,9 @@ type WebSpeechRecognition = {
   start: () => void;
   stop: () => void;
   abort: () => void;
+  onstart?: () => void;
+  onspeechstart?: () => void;
+  onspeechend?: () => void;
   onresult:
     | ((e: {
         resultIndex: number;
@@ -197,6 +212,8 @@ function createWebSpeechRecognizer(continuous: boolean): Recognizer {
         rec.maxAlternatives = 1;
         let delivered = 0;
         let finalText = "";
+        rec.onstart = rec.onspeechend = h.onActivity;
+        rec.onspeechstart = h.onSpeechStart;
         rec.onresult = (e) => {
           const fresh: string[] = [];
           finalText = "";
@@ -344,7 +361,7 @@ function createRecordingRecognizer(continuous: boolean): Recognizer {
         const format = extFromMime(rec.mimeType || mime);
         let chunks: Blob[] = [];
         let lastVoice = 0;
-        let segmentStart = Date.now();
+        let lastActivity = Date.now();
         let meter: AnalyserNode | undefined;
         if (context) {
           meter = context.createAnalyser();
@@ -361,7 +378,6 @@ function createRecordingRecognizer(continuous: boolean): Recognizer {
           const final = stopping || !continuous || !stream?.active;
           const hasSpeech = lastVoice > 0 || !meter || context?.state !== "running";
           lastVoice = 0;
-          segmentStart = Date.now();
           if (final) release();
           else {
             // Each utterance is a complete audio file. Keep capturing while it uploads.
@@ -395,8 +411,12 @@ function createRecordingRecognizer(continuous: boolean): Recognizer {
             analyser.getFloatTimeDomainData(samples);
             const level = Math.sqrt(samples.reduce((sum, n) => sum + n * n, 0) / samples.length);
             const now = Date.now();
-            if (level > 0.012) lastVoice = now;
-            if (lastVoice ? now - lastVoice >= 1000 : now - segmentStart >= 15000) rec.stop();
+            if (level > 0.012) lastVoice = lastActivity = now;
+            // Keep the silence deadline across uploads on the same live stream.
+            if (now - lastActivity >= SILENCE_MS) {
+              stopping = true;
+              rec.stop();
+            } else if (lastVoice && now - lastVoice >= 1000) rec.stop();
           }, 100);
         }
       } catch (e) {
@@ -452,7 +472,7 @@ export function detectEngine(): SpeechEngine {
 
 export function createRecognizer(continuous = false): Recognizer {
   const engine = detectEngine();
-  if (engine === "native") return createNativeRecognizer();
+  if (engine === "native") return createNativeRecognizer(continuous);
   if (engine === "record") return createRecordingRecognizer(continuous);
   if (engine === "web") return createWebSpeechRecognizer(continuous);
   return {
@@ -463,78 +483,82 @@ export function createRecognizer(continuous = false): Recognizer {
   };
 }
 
-// Android and some browsers end recognition at a pause. Keep one logical
-// dictation session across those segments until the user finishes or cancels.
+// One user gesture starts one recognition session. Restarting after onEnd
+// repeatedly triggers the system microphone tone on Android.
 export function createDictationRecognizer(): Recognizer & { cancel: () => Promise<void> } {
   const engine = createRecognizer(true);
   let generation = 0;
   let finishing = false;
-  let restart: ReturnType<typeof setTimeout> | undefined;
-  let complete: (() => void) | undefined;
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  const stop = async () => {
+    if (finishing) return;
+    finishing = true;
+    clearTimeout(idle);
+    await engine.stop(); // Allow the engine to deliver the final transcript.
+  };
   return {
     ...engine,
+    stop,
     async start(h) {
       const current = ++generation;
-      clearTimeout(restart);
+      clearTimeout(idle);
       finishing = false;
       let heard = false;
       let failed = false;
       const active = () => current === generation;
-      complete = () => {
-        if (!active()) return;
-        ++generation;
-        complete = undefined;
-        if (!failed && !heard) h.onError(NO_SPEECH_MSG);
-        h.onEnd?.();
+      const activity = () => {
+        // Recorded audio uses the local level meter, never server response time.
+        if (!active() || finishing || engine.engine === "record") return;
+        clearTimeout(idle);
+        idle = setTimeout(() => {
+          if (active()) void stop();
+        }, SILENCE_MS);
       };
-      const segment = async () => {
-        if (!active()) return;
-        restart = undefined;
-        await engine.start({
-          onPartial(value) {
-            if (!active()) return;
-            h.onPartial?.(value);
-          },
-          onResult(value) {
-            if (!active()) return;
-            if (failed || !value.trim()) return;
-            heard = true;
-            h.onResult(value.trim());
-          },
-          onError(message) {
-            if (!active() || (message === NO_SPEECH_MSG && engine.engine !== "record")) return;
-            failed = true;
-            h.onError(message);
-          },
-          onUnavailable(message) {
-            if (!active()) return;
-            failed = true;
-            notifyUnavailable(h, message);
-          },
-          onEnd() {
-            if (!active()) return;
-            if (finishing || failed || engine.engine === "record") complete?.();
-            else {
-              restart = setTimeout(() => void segment(), 250);
-            }
-          },
-        });
-      };
-      await segment();
-    },
-    async stop() {
-      if (finishing) return;
-      finishing = true;
-      if (restart !== undefined) {
-        clearTimeout(restart);
-        restart = undefined;
-        complete?.();
-      } else await engine.stop();
+      await engine.start({
+        onActivity: activity,
+        onSpeechStart() {
+          // A slow first transcript is not silence. Android handles the pause
+          // after speech itself; web results and speechend rearm the deadline.
+          if (active()) clearTimeout(idle);
+        },
+        onPartial(value) {
+          if (!active()) return;
+          if (engine.engine !== "native" || !nativeBridge()?.startDictation) activity();
+          else clearTimeout(idle);
+          h.onPartial?.(value);
+        },
+        onResult(value) {
+          if (!active() || failed || !value.trim()) return;
+          activity();
+          heard = true;
+          h.onResult(value.trim());
+        },
+        onError(message) {
+          if (!active() || message === NO_SPEECH_MSG) return;
+          failed = true;
+          clearTimeout(idle);
+          h.onError(message);
+        },
+        onUnavailable(message) {
+          if (!active()) return;
+          failed = true;
+          clearTimeout(idle);
+          notifyUnavailable(h, message);
+        },
+        onEnd() {
+          if (!active()) return;
+          ++generation;
+          finishing = true;
+          clearTimeout(idle);
+          if (!failed && !heard) h.onError(NO_SPEECH_MSG);
+          h.onEnd?.();
+        },
+      });
     },
     async cancel() {
       ++generation;
-      clearTimeout(restart);
-      complete = undefined;
+      finishing = true;
+      clearTimeout(idle);
       if (engine.cancel) await engine.cancel();
       else await engine.stop();
     },

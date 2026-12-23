@@ -1260,7 +1260,7 @@ export function SmartAssistant() {
                   {listening ? <MicOff className="h-9 w-9" /> : <Mic className="h-9 w-9" />}
                 </button>
                 <div className="text-center text-sm font-medium">
-                  {listening ? "در حال شنیدن… پس از هر دستور کمی مکث کنید. برای پایان بزنید." : "برای صحبت بزنید؛ بین دو دستور بگویید «دستور بعدی»"}
+                  {listening ? "در حال شنیدن… بعد از چند ثانیه سکوت خودکار متوقف می‌شود. برای پایان زودتر بزنید." : "برای صحبت بزنید؛ بین دو دستور بگویید «دستور بعدی»"}
                 </div>
                 <button
                   type="button"

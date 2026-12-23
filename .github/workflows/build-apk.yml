@@ -242,6 +242,7 @@ jobs:
               private static final int REQ_MEDIA = 1207;
               private SpeechRecognizer speechRecognizer;
               private boolean pendingVoiceStart = false;
+              private boolean dictationMode = false;
               private PermissionRequest pendingWebPermissionRequest;
 
               @Override
@@ -391,7 +392,10 @@ jobs:
                           WebView view = MainActivity.this.bridge.getWebView();
                           view.post(() -> view.evaluateJavascript("window.dispatchEvent(new Event('kamali-native-speech-ready'))", null));
                       }
-                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onBeginningOfSpeech() {
+                          WebView view = MainActivity.this.bridge.getWebView();
+                          view.post(() -> view.evaluateJavascript("window.dispatchEvent(new Event('kamali-native-speech-begin'))", null));
+                      }
                       @Override public void onRmsChanged(float rmsdB) {}
                       @Override public void onBufferReceived(byte[] buffer) {}
                       @Override public void onEndOfSpeech() {}
@@ -421,6 +425,11 @@ jobs:
                   intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR");
                   intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                   intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                  if (dictationMode) {
+                      // Recognition services may choose their own silence thresholds.
+                      intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L);
+                      intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L);
+                  }
                   intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
                   try {
                       speechRecognizer.startListening(intent);
@@ -431,8 +440,14 @@ jobs:
 
               public class KamaliVoiceBridge {
                   @JavascriptInterface
-                  public void start() {
+                  public void start() { begin(false); }
+
+                  @JavascriptInterface
+                  public void startDictation() { begin(true); }
+
+                  private void begin(boolean dictation) {
                       runOnUiThread(() -> {
+                          dictationMode = dictation;
                           if (!hasRecordPermission()) {
                               pendingVoiceStart = true;
                               requestRuntimeMediaPermissions(true, false);

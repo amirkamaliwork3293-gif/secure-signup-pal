@@ -447,7 +447,7 @@ function VoicePageInner() {
             {listening ? <MicOff className="h-10 w-10" /> : <Mic className="h-10 w-10" />}
           </button>
           <div className="text-center text-sm font-medium">
-            {listening ? "در حال شنیدن… پس از هر دستور کمی مکث کنید. برای پایان بزنید." : "برای صحبت بزنید"}
+            {listening ? "در حال شنیدن… بعد از چند ثانیه سکوت خودکار متوقف می‌شود. برای پایان زودتر بزنید." : "برای صحبت بزنید"}
           </div>
           <button
             type="button"
